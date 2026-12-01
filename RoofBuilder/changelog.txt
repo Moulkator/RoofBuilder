@@ -1,5 +1,10 @@
 ROOF BUILDER
 
+1.3.2
+NEW:
+- Added Freeze Shape (Select Tool): the roof keeps its outline as it is now; allowing Edit Points to modify it without changing the roof layout.
+
+
 1.3.1
 NEW:
 - Added the Flat Roof switch to the Pattern Tool (its settings stay in the Select Tool)

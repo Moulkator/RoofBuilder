@@ -309,6 +309,8 @@ uniform float columns = 8.0;
 uniform bool taper = true;
 uniform sampler2D edges;
 uniform int edge_count = 0;
+// Freeze Shape: sides of the shape cut into the frozen roof (row 6 of edges).
+uniform int cut_count = 0;
 uniform float pitch_scale = 1.0;
 uniform bool smooth_shape = true;
 uniform bool apex_moved = false;
@@ -773,8 +775,62 @@ float own_height(vec2 p)
 
 // Is this roof really drawn at p? (inside the shape, above its visible eave,
 // and not hidden under a merged roof that rises higher.)
+// Freeze Shape: signed distance (inside > 0) to the nearest side of the shape
+// when that side is cut into the roof, else a huge value. Row 6: the shape's
+// sides (interior on their left), row 7.x: 1 if cut.
+float cut_side(vec2 p)
+{
+	float bd = 100000000.0;
+	bool bcut = false;
+	// Inside / outside from the crossings (the side of the nearest line is
+	// wrong around inner corners, where the nearest point is a corner).
+	bool inside = false;
+	for (int i = 0; i < cut_count; i++)
+	{
+		vec4 e = texelFetch(edges, ivec2(i, 6), 0);
+		vec2 ab = e.zw - e.xy;
+		vec2 ap = p - e.xy;
+		float h = clamp(dot(ap, ab) / max(dot(ab, ab), 0.000001), 0.0, 1.0);
+		float d = length(ap - ab * h);
+		if (d < bd)
+		{
+			bd = d;
+			bcut = texelFetch(edges, ivec2(i, 7), 0).x > 0.5;
+		}
+		if ((e.y > p.y) != (e.w > p.y) && p.x < e.x + (p.y - e.y) * ab.x / ab.y)
+		{
+			inside = !inside;
+		}
+	}
+	return bcut ? (inside ? bd : -bd) : 100000000.0;
+}
+
+// Freeze Shape: signed distance (inside > 0) to the frozen outline (row 0).
+float frozen_side(vec2 p)
+{
+	float bd = 100000000.0;
+	bool inside = false;
+	for (int i = 0; i < edge_count; i++)
+	{
+		vec4 e = texelFetch(edges, ivec2(i, 0), 0);
+		vec2 ab = e.zw - e.xy;
+		vec2 ap = p - e.xy;
+		float h = clamp(dot(ap, ab) / max(dot(ab, ab), 0.000001), 0.0, 1.0);
+		bd = min(bd, length(ap - ab * h));
+		if ((e.y > p.y) != (e.w > p.y) && p.x < e.x + (p.y - e.y) * ab.x / ab.y)
+		{
+			inside = !inside;
+		}
+	}
+	return inside ? bd : -bd;
+}
+
 bool roof_drawn(vec2 p)
 {
+	if (cut_count > 0 && cut_side(p) < 0.0)
+	{
+		return false;
+	}
 	float ho = own_height(p);
 	if (ho < 0.0)
 	{
@@ -1740,6 +1796,11 @@ void fragment()
 	{
 		float tpx = max(max(length(dFdx(v_local)), length(dFdy(v_local))), 0.0001);
 		COLOR = cap_tip_mode(v_local, COLOR, tpx);
+		if (cut_count > 0)
+		{
+			// Freeze Shape: no cap ends past the cuts.
+			COLOR.a *= clamp(cut_side(v_local) / tpx, 0.0, 1.0);
+		}
 	}
 	else
 	{
@@ -2629,6 +2690,24 @@ void fragment()
 		}
 		h_own = min(h_own, flat_top_h());
 	}
+	if (cut_count > 0)
+	{
+		// Freeze Shape: the cuts are smoothed (the shape's own sides are
+		// not), with Side Lines along them, over the caps and flat part.
+		float kpx = max(max(length(dx), length(dy)), 0.000001);
+		float ksd = cut_side(v_local);
+		if (ksd < 10000000.0)
+		{
+			if (side_ink)
+			{
+				float k_ink = max(ink_h * 0.04, kpx * 1.5);
+				texel *= mix(1.0, 0.12, (1.0 - smoothstep(k_ink * 0.5, k_ink, ksd)) * smoothstep(0.6, 0.95, alpha));
+			}
+			alpha *= clamp(ksd / kpx, 0.0, 1.0);
+		}
+		// Nothing where the shape reaches past the frozen roof.
+		alpha *= clamp(frozen_side(v_local) / kpx + 1.0, 0.0, 1.0);
+	}
 	float keep = round_keep;
 	if (merge_on)
 	{
@@ -3124,7 +3203,9 @@ func _sync_shape(node, key: String, cfg) -> void:
 	st["sig"] = sig
 	_geo_rev += 1
 	st["lsig"] = lsig
-	update_material(mat, node.polygon, full, st)
+	var rpoly = _roof_poly(node, full)
+	st["cut_edges"] = _cut_edges(node.polygon, rpoly) if rpoly != node.polygon else []
+	update_material(mat, rpoly, full, st)
 	_update_skirt(node, mat, full, st)
 	_update_tips(node, mat)
 
@@ -3203,7 +3284,7 @@ func _find_merge_partner(node, key: String):
 		var prot = 0.0
 		if pn.material is ShaderMaterial and pn.material.get_shader_param("rotation") != null:
 			prot = float(pn.material.get_shader_param("rotation"))
-		lst.append({"poly": pn.polygon, "cfg": f[2], "xf": xf, "tex": ptex, "rot": prot,
+		lst.append({"poly": _roof_poly(pn, f[2]), "cfg": f[2], "xf": xf, "tex": ptex, "rot": prot,
 			"pxf": pn.get_global_transform()})
 		sig += "%.3f|%s|%s|%s|%d|%.4f;" % [_poly_hash(pn.polygon), str(xf), str(pn.get_global_transform()), str(f[2]),
 			ptex.get_instance_id() if ptex != null else 0, prot]
@@ -3243,6 +3324,77 @@ func _drawn_below(a, b) -> bool:
 	if pa == pb:
 		return a.get_index() < b.get_index()
 	return false
+
+
+# Freeze Shape: the outline the roof is built on (the shape's own polygon
+# until it is frozen; the shape then only cuts the roof).
+func _roof_poly(node, cfg) -> PoolVector2Array:
+	if cfg is Dictionary:
+		var fz = cfg.get("frozen")
+		if fz is Array and fz.size() >= 6:
+			var out = PoolVector2Array()
+			for i in range(0, fz.size() - 1, 2):
+				out.append(Vector2(float(fz[i]), float(fz[i + 1])))
+			return out
+	return node.polygon
+
+
+func _freeze_data(poly: PoolVector2Array) -> Array:
+	var out = []
+	for p in poly:
+		out.append(p.x)
+		out.append(p.y)
+	return out
+
+
+# The shape's sides, interior on their left: [a, b, cut], cut when not on
+# the frozen outline. Empty when nothing is cut.
+func _cut_edges(shape: PoolVector2Array, roof: PoolVector2Array) -> Array:
+	var out = []
+	var n = shape.size()
+	if n < 3:
+		return out
+	var area = 0.0
+	for i in range(n):
+		area += shape[i].cross(shape[(i + 1) % n])
+	var any_cut = false
+	for i in range(n):
+		var a = shape[i]
+		var b = shape[(i + 1) % n]
+		if area < 0.0:
+			a = shape[(i + 1) % n]
+			b = shape[i]
+		if a.distance_squared_to(b) < 0.0001:
+			continue
+		var on_outline = false
+		var m = roof.size()
+		for j in range(m):
+			var ra = roof[j]
+			var rb = roof[(j + 1) % m]
+			if _seg_dist(a, ra, rb) < 0.5 and _seg_dist(b, ra, rb) < 0.5:
+				on_outline = true
+				break
+		any_cut = any_cut or not on_outline
+		out.append([a, b, not on_outline])
+	return out if any_cut else []
+
+
+func _seg_dist(p: Vector2, a: Vector2, b: Vector2) -> float:
+	var ab = b - a
+	var h = clamp((p - a).dot(ab) / max(ab.length_squared(), 0.000001), 0.0, 1.0)
+	return p.distance_to(a + ab * h)
+
+
+# Distance from p to a polygon (0 inside).
+func _poly_dist(p: Vector2, poly: PoolVector2Array) -> float:
+	if poly.size() < 3:
+		return 100000000.0
+	if Geometry.is_point_in_polygon(p, poly):
+		return 0.0
+	var d = 100000000.0
+	for i in range(poly.size()):
+		d = min(d, _seg_dist(p, poly[i], poly[(i + 1) % poly.size()]))
+	return d
 
 
 func _global_rect(node) -> Rect2:
@@ -3326,7 +3478,7 @@ func _update_skirt(node, mat: ShaderMaterial, cfg: Dictionary, st: Dictionary = 
 	var vw = mat.get_shader_param("valley_w")
 	var w = max(float(vw) if vw != null else _valley_w(min(float(rh), 128.0) if rh != null else 64.0), 1.0)
 	# Area covered (shape space): the shape's box plus the reach of the shadow.
-	var poly: PoolVector2Array = node.polygon
+	var poly: PoolVector2Array = _roof_poly(node, full)
 	var rect = Rect2(poly[0], Vector2.ZERO)
 	for p in poly:
 		rect = rect.expand(p)
@@ -3472,7 +3624,10 @@ func _bake_holder(tree: SceneTree) -> Node:
 # above the shape with a copy of its material (tip_mode), show that part.
 func _update_tips(node, mat: ShaderMaterial) -> void:
 	var holder = node.get_node_or_null(TIPS_NAME)
-	var poly: PoolVector2Array = node.polygon
+	var tstore = _get_store()
+	var tcfg = tstore.get(_key_of(node)) if tstore != null else null
+	var poly: PoolVector2Array = _roof_poly(node, tcfg)
+	var frozen = poly != node.polygon
 	var n = poly.size()
 	var need = n >= 3 and int(mat.get_shader_param("roof_mode")) == MODE_HIP \
 		and mat.get_shader_param("ridge_caps") == true \
@@ -3505,6 +3660,9 @@ func _update_tips(node, mat: ShaderMaterial) -> void:
 			continue
 		var cr = d1.normalized().cross(d2.normalized())
 		if cr * sign(area) > 0.34 and quads.size() < 64:
+			# Freeze Shape: no tip on a corner cut away.
+			if frozen and _poly_dist(b, node.polygon) > 1.0:
+				continue
 			quads.append(b)
 	if holder == null:
 		holder = Node2D.new()
@@ -4603,6 +4761,7 @@ func _set_edges(mat: ShaderMaterial, poly: PoolVector2Array, apex: Vector2, st: 
 	var n = poly.size()
 	if n < 3:
 		mat.set_shader_param("edge_count", 0)
+		mat.set_shader_param("cut_count", 0)
 		return
 	n = int(min(n, MAX_EDGES))
 	var area = 0.0
@@ -4621,9 +4780,14 @@ func _set_edges(mat: ShaderMaterial, poly: PoolVector2Array, apex: Vector2, st: 
 		lens.append(poly[i].distance_to(poly[(i + 1) % n]))
 	var runs = _cap_runs(n, dirs, nrm, lens, sgn)
 	var ends = _cap_ends(poly, n, dirs, nrm, sgn, runs["soft"], runs["tt"])
+	var cuts = st.get("cut_edges", [])
+	var cn = int(min(cuts.size(), MAX_EDGES))
 	var img = Image.new()
-	img.create(n, 6, false, Image.FORMAT_RGBAF)
+	img.create(int(max(n, cn)), 8, false, Image.FORMAT_RGBAF)
 	img.lock()
+	for k in range(cn):
+		img.set_pixel(k, 6, Color(cuts[k][0].x, cuts[k][0].y, cuts[k][1].x, cuts[k][1].y))
+		img.set_pixel(k, 7, Color(1.0 if cuts[k][2] else 0.0, 0.0, 0.0, 0.0))
 	for i in range(n):
 		var a = poly[i]
 		var b = poly[(i + 1) % n]
@@ -4650,6 +4814,7 @@ func _set_edges(mat: ShaderMaterial, poly: PoolVector2Array, apex: Vector2, st: 
 	etex.create_from_image(img, 0)
 	mat.set_shader_param("edges", etex)
 	mat.set_shader_param("edge_count", n)
+	mat.set_shader_param("cut_count", cn)
 	mat.set_shader_param("cap_ends", ends.size())
 	st["perimeter"] = acc
 
@@ -5729,6 +5894,9 @@ func _make_section(align: Node, anchor, node_name: String, section: String, full
 			"Moves the roof top away from the centre of the shape.",
 			section, "apex_on")
 		c["apex_box"] = _make_apex_box(opts, c, section, icon_reset)
+		c["freeze_on"] = _make_toggle(opts, "Freeze Shape",
+			"Keeps the roof as it is now: editing the shape afterwards (moving\nor removing points, cutting it) only cuts the roof, its slopes\nand ridges stay in place. Side Lines are drawn along the cuts.\nOff: the roof is built on the shape again.",
+			section, "freeze_on")
 		# Label, cog, then the switch: the cog sits just left of ON/OFF.
 		var mtip = "Joins this roof to the roof it overlaps the most among those\ndrawn below it: where that roof rises higher, it shows through,\nso the two roofs meet on their real intersection line.\nTip: put the roof with the most cut-out eave (round tiles,\nscales) on top, so its own edge is drawn over the other one."
 		var mrow = HBoxContainer.new()
@@ -5903,7 +6071,7 @@ func _group_ui(c: Dictionary) -> void:
 	var seams = [c["seams"]["row"]]
 	var groups = []
 	if full:
-		shape += [c["curve"]["row"], c["taper"], c["apex_on_row"], c["apex_box"]]
+		shape += [c["curve"]["row"], c["taper"], c["apex_on_row"], c["apex_box"], c["freeze_on"]]
 		seams += [c["cap_box"], c["side_ink"]]
 		groups = [shape, seams, [c["flat_on_row"], c["flat_box"]], [c["merge"].get_parent(), c["merge_box"]],
 			[c["shade_on_row"], c["global_light"], c["shade"]["row"], c["light"]["row"]],
@@ -6433,6 +6601,7 @@ func _set_ui_values(section: String, cfg, enabled: bool) -> void:
 	c["seams"]["option"].select(full["seams"])
 	c["profile"]["option"].select(full["profile"])
 	if c["full"]:
+		c["freeze_on"].pressed = full.has("frozen")
 		_set_ctl(c["curve"], full["curve"])
 		_set_ctl(c["ridge_offset"], full["ridge_offset"])
 		_set_ctl(c["scale"], full["scale"])
@@ -6993,7 +7162,32 @@ func _on_toggle_changed(pressed: bool, section: String, field: String) -> void:
 	if field == "global_light":
 		_on_global_light(pressed)
 		return
+	if field == "freeze_on":
+		_on_freeze(pressed)
+		return
 	_apply_fields(section, {field: pressed})
+
+
+# Freeze Shape: each selected roof keeps its own outline as it is now.
+func _on_freeze(pressed: bool) -> void:
+	var store = _get_store()
+	if store == null:
+		return
+	_roof_cache = null
+	for shape in _sel_shapes:
+		if not _is_pattern_shape(shape):
+			continue
+		var key = _key_of(shape)
+		if key == "" or not store.has(key):
+			continue
+		var cfg = _full_cfg(store[key])
+		if pressed:
+			if not cfg.has("frozen"):
+				cfg["frozen"] = _freeze_data(shape.polygon)
+		else:
+			cfg.erase("frozen")
+		store[key] = cfg
+		_sync_shape(shape, key, cfg)
 
 
 # Turning Global Lighting on starts from the light shown (no jump); turning it
@@ -8145,6 +8339,10 @@ func _on_settings_paste() -> void:
 		if key == "":
 			continue
 		var cfg = _full_cfg(_settings_clip.duplicate(true))
+		cfg.erase("frozen")
+		var old = store.get(key)
+		if old is Dictionary and old.has("frozen"):
+			cfg["frozen"] = old["frozen"]
 		store[key] = cfg
 		_sync_shape(shape, key, cfg)
 	_set_ui_values("select", _settings_clip, true)
