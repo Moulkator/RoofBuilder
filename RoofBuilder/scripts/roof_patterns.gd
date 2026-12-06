@@ -72,8 +72,6 @@ const RC_PARTS = [["all"], ["tile"], ["hip", "ridge"], ["hip"], ["ridge"], ["fla
 const RC_KEYS = ["all_bright", "all_hue", "all_sat", "tile_bright", "tile_hue", "tile_sat", "hip_bright", "hip_hue", "hip_sat",
 	"ridge_bright", "ridge_hue", "ridge_sat", "flat_bright", "flat_hue", "flat_sat"]
 # Settings of a slider standing for others (see _linked): reset values.
-# Reset buttons: neutral values where they differ from the defaults.
-const RESET_VALUES = {"flat_rot": 0.0, "flat_scale": 100.0}
 const VIRTUAL_DEFAULTS = {"cap_wsl": 100.0, "rc_bright": 0.0, "rc_hue": 0.0, "rc_sat": 0.0}
 # Cap Style Path: Path Tool textures as ridge / hip caps.
 const CAP_PATH = 4
@@ -279,6 +277,11 @@ uniform float flat_rot = 0.0;
 uniform float flat_scale = 1.0;
 // A ridge (cap, with the Ridge Caps settings) all around the flat part.
 uniform bool flat_edge = false;
+// Map frame of the shape (local -> map): the flat part's texture is laid
+// in map space, so the flat parts of merged roofs line up.
+uniform vec2 flat_ax = vec2(1.0, 0.0);
+uniform vec2 flat_ay = vec2(0.0, 1.0);
+uniform vec2 flat_origin = vec2(0.0);
 // Centered roofs: curved slope (Profile). Its lookup table is row 2 of lut
 // (see profile_at): at x = share of the way up as a cone (0 eave, 1 top),
 // r = share of the way up along the curved slope, g = how much it slopes
@@ -501,9 +504,12 @@ float round_end_t(vec2 b, float v_hi, float v_lo, bool rs, bool re, float x0, fl
 }
 
 // Height of merged roof pi at v, from its visible eave, in the same units as
-// t (distance from the eave); -1 outside it.
-float merge_height(vec2 v, int pi)
+// t (distance from the eave); -1 outside it. fd: when its flat part merges
+// with this roof's (same flat look), signed distance to the edge of its flat
+// part (> 0 inside), else -100000000.
+float merge_height(vec2 v, int pi, out float fd)
 {
+	fd = -100000000.0;
 	int r0 = pi * 5;
 	vec4 p0 = texelFetch(merge_data, ivec2(0, r0), 0);
 	vec4 p1 = texelFetch(merge_data, ivec2(1, r0), 0);
@@ -530,7 +536,12 @@ float merge_height(vec2 v, int pi)
 			return -1.0;
 		}
 		float hcs = (1.0 - rc / rrc) * p3.x * p3.y;
-		float fcs = texelFetch(merge_data, ivec2(6, r0), 0).x;
+		vec4 p6s = texelFetch(merge_data, ivec2(6, r0), 0);
+		float fcs = p6s.x;
+		if (fcs >= 0.0 && p6s.y > 0.5)
+		{
+			fd = (hcs - fcs) / max(p3.y, 0.0001);
+		}
 		return (fcs >= 0.0 ? min(hcs, fcs) : hcs) - p0.w;
 	}
 	bool inside = false;
@@ -608,24 +619,91 @@ float merge_height(vec2 v, int pi)
 		hm = max(1.0 - r / rr, 0.0) * p3.x * p3.y;
 	}
 	// Flat Roof: its flat top.
-	float fct = texelFetch(merge_data, ivec2(6, r0), 0).x;
+	vec4 p6 = texelFetch(merge_data, ivec2(6, r0), 0);
+	float fct = p6.x;
 	if (fct >= 0.0)
 	{
+		if (p6.y > 0.5)
+		{
+			fd = (hm - fct) / max(p3.y, 0.0001);
+		}
 		hm = min(hm, fct);
 	}
 	return hm - p0.w;
 }
 
+// Half width of the ridge around the flat part (as cap_hw(true, -1.0)), or
+// of its ink line without Ridge Caps.
+float flat_edge_hw()
+{
+	if (!flat_edge)
+	{
+		return max(ink_h * 0.03, 1.0);
+	}
+	if (cap_style == 3)
+	{
+		vec2 ps = vec2(textureSize(cap_ridge_tex, 0));
+		return max(ps.y, 2.0) * 0.5 * cap_scale;
+	}
+	return cap_base * 1.15 * cap_scale * 0.5;
+}
+
+// Merged roofs with the same flat part: 1 on and around the ridge of the
+// flat parts (fd: distance to the edge of a flat part), where junction lines
+// and valley shadows would cross it, falling to 0 a valley width away.
+float flat_edge_near(float fd)
+{
+	float w = flat_edge_hw() * 1.25;
+	return 1.0 - smoothstep(w, w + max(valley_w, w), abs(fd));
+}
+
 // Highest of the merged roofs at v (they form one roof surface), -1 where
-// none of them is.
-float merge_height_all(vec2 v)
+// none of them is. Merged roofs whose flat part looks the same as this
+// roof's share one flat part with it (own_fd: this roof's distance to the
+// edge of its flat part, > 0 inside). Near the edge of that shared flat
+// part, the roof whose flat part reaches farther is drawn (its flat part or
+// its ridge, never cut by the other roof's slope: the ridges meet on a
+// mitre line). Elsewhere, the flat parts cover the slopes of the other roof.
+// pfd: highest flat distance (see merge_height) of those roofs.
+float merge_height_all(vec2 v, float own_fd, out float pfd)
 {
 	float hb = -1.0;
+	pfd = -100000000.0;
+	float w = flat_edge_hw();
 	for (int pi = 0; pi < merge_count; pi++)
 	{
-		float hp = merge_height(v, pi);
+		float fd;
+		float hp = merge_height(v, pi, fd);
 		if (hp >= 0.0)
 		{
+			if (fd > -10000000.0)
+			{
+				pfd = max(pfd, fd);
+				float fmax = max(own_fd, fd);
+				bool p_wins;
+				if (fmax >= -w && fmax < w * 1.5)
+				{
+					p_wins = fd > own_fd;
+				}
+				else if (own_fd >= 0.0)
+				{
+					p_wins = false;
+				}
+				else if (fd >= 0.0)
+				{
+					p_wins = true;
+				}
+				else
+				{
+					hb = max(hb, hp);
+					continue;
+				}
+				if (!p_wins)
+				{
+					continue;
+				}
+				hp += 10000.0;
+			}
 			hb = max(hb, hp);
 		}
 	}
@@ -831,17 +909,19 @@ bool roof_drawn(vec2 p)
 	{
 		return false;
 	}
-	float ho = own_height(p);
+	float hr = own_height_raw(p);
+	if (hr < 0.0)
+	{
+		return false;
+	}
+	float ftop = flat_top_h();
+	float ho = min(hr, ftop) - own_vis;
 	if (ho < 0.0)
 	{
 		return false;
 	}
-	ho -= own_vis;
-	if (ho < 0.0)
-	{
-		return false;
-	}
-	float hb = merge_height_all(p);
+	float pfd;
+	float hb = merge_height_all(p, flat_on ? (hr - ftop) / max(pitch_scale, 0.0001) : -100000000.0, pfd);
 	return hb < 0.0 || ho + merge_raise >= hb;
 }
 
@@ -881,8 +961,16 @@ vec4 skirt_shadow(vec2 v)
 	{
 		return vec4(0.0);
 	}
-	// Only on a merged roof (inside its visible eave).
-	if (merge_height_all(v) < 0.0)
+	// Only on a merged roof (inside its visible eave), and never on a flat
+	// part merged with this roof's (one flat part, no edge there).
+	float pfd;
+	if (merge_height_all(v, -100000000.0, pfd) < 0.0 || pfd > 0.0)
+	{
+		return vec4(0.0);
+	}
+	// (none over the ridge of a merged flat part)
+	float sk_k = pfd > -10000000.0 ? 1.0 - flat_edge_near(pfd) : 1.0;
+	if (sk_k <= 0.0)
 	{
 		return vec4(0.0);
 	}
@@ -911,7 +999,7 @@ vec4 skirt_shadow(vec2 v)
 	}
 	// Nothing deep under the drawn part itself (it would show through
 	// translucent textures).
-	return vec4(0.0, 0.0, 0.0, valley_strength * valley_fade(x) * (1.0 - smoothstep(0.8, 0.97, c)));
+	return vec4(0.0, 0.0, 0.0, valley_strength * valley_fade(x) * (1.0 - smoothstep(0.8, 0.97, c)) * sk_k);
 }
 
 float course_rand(float k)
@@ -2591,6 +2679,23 @@ void fragment()
 		// (towards the flat part)
 		flat_en = fbest > 0.0001 ? fsg * fdv / fbest : vec2(0.0);
 	}
+	// Merged roofs at this pixel (see merge_height_all); m_pfd: how far
+	// inside a merged roof's flat part that is the same as this one's.
+	float m_pfd = -100000000.0;
+	float m_hb = -1.0;
+	// (share of this pixel left to the merged roof's ridge, see below)
+	float f_flat_cut = 0.0;
+	// Near the ridge of merged flat parts: no junction line / valley shadow
+	// across it (1 = none).
+	float f_edge_near = 0.0;
+	if (m_pfd > -10000000.0)
+	{
+		f_edge_near = flat_edge_near(min(abs(flat_d), abs(m_pfd)));
+	}
+	if (merge_on)
+	{
+		m_hb = merge_height_all(v_local, flat_on ? flat_d : -100000000.0, m_pfd);
+	}
 	if (flat_on)
 	{
 		float fpx = max(max(length(dx), length(dy)), 0.000001);
@@ -2600,7 +2705,8 @@ void fragment()
 			// Flat part: its own texture laid flat (not shaded), over the
 			// slopes and their caps.
 			float fa = rotation + flat_rot;
-			vec2 fp = vec2(cos(fa) * v_local.x + sin(fa) * v_local.y, cos(fa) * v_local.y - sin(fa) * v_local.x);
+			vec2 fw_pos = flat_ax * v_local.x + flat_ay * v_local.y + flat_origin;
+			vec2 fp = vec2(cos(fa) * fw_pos.x + sin(fa) * fw_pos.y, cos(fa) * fw_pos.y - sin(fa) * fw_pos.x);
 			vec4 fc;
 			if (flat_src == 1)
 			{
@@ -2639,17 +2745,30 @@ void fragment()
 				texel *= mix(1.0, 0.12, (1.0 - smoothstep(f_side * 0.5, f_side, fde)) * f_cov);
 			}
 		}
-		float fad = abs(flat_d);
+		// Merged roofs with the same flat part: one flat part (the union of
+		// both), its ridge / ink line runs along the edge of the union.
+		float fdu = max(flat_d, m_pfd);
+		float fad = abs(fdu);
 		if (flat_edge && flat_frac < 0.999)
 		{
 			// Ridge all around the flat part: a cap with the Ridge Caps
-			// settings, centred on its edge.
+			// settings, centred on its edge. Where the edge of a merged
+			// roof's flat part is the nearer one (f_own < 1), its own ridge
+			// shows instead: this roof is cut along it, so the two ridges
+			// meet on a mitre line, each with its own direction.
 			float ehw = cap_hw(true, -1.0);
-			if (fad < ehw * 2.5)
+			float f_own = clamp((flat_d - m_pfd) / fpx + 0.5, 0.0, 1.0);
+			if (m_pfd > -10000000.0)
+			{
+				f_flat_cut = (1.0 - f_own) * (1.0 - smoothstep(ehw * 1.25, ehw * 1.5, abs(m_pfd)));
+			}
+			if (abs(flat_d) < ehw * 2.5 && f_own > 0.0)
 			{
 				float esh = 0.0;
 				vec2 en = length(flat_en) > 0.5 ? flat_en : (length(face_n) > 0.0001 ? -normalize(face_n) : vec2(0.0, -1.0));
 				vec4 ec = cap_piece(flat_a, flat_d / ehw, -1.0, en, vec2(0.0), ehw, COLOR, size, fpx, esh, true);
+				ec.a *= f_own;
+				esh *= f_own;
 				texel *= 1.0 - (cap_style == 3 ? 0.5 : 0.35) * esh * esh * smoothstep(0.6, 0.95, alpha);
 				if (ec.a > 0.0)
 				{
@@ -2718,7 +2837,7 @@ void fragment()
 		vec2 pdx = dFdx(v_local);
 		vec2 pdy = dFdy(v_local);
 		float px_w = max(max(length(pdx), length(pdy)), 0.000001);
-		float hb = merge_height_all(v_local);
+		float hb = m_hb;
 		float dh = (h_own - own_vis + merge_raise) - hb;
 		// Heights change by about 1-3 per unit (roof slopes): clamped, so the
 		// garbage derivatives on the shape's own border cannot make a far cut
@@ -2746,11 +2865,11 @@ void fragment()
 		{
 			// Valley shadow on this roof too (the roof below gets the same
 			// one from the skirt): darkest on the line, fading out smoothly.
-			texel *= 1.0 - valley_strength * valley_fade(1.0 - d_edge / max(valley_w, 0.001)) * ink_a;
+			texel *= 1.0 - valley_strength * valley_fade(1.0 - d_edge / max(valley_w, 0.001)) * ink_a * (1.0 - f_edge_near);
 		}
 		if (d_edge < ink_w)
 		{
-			float jband = 1.0 - smoothstep(ink_w * 0.5, ink_w, d_edge);
+			float jband = (1.0 - smoothstep(ink_w * 0.5, ink_w, d_edge)) * (1.0 - f_edge_near);
 			if (kept)
 			{
 				texel *= mix(1.0, 0.12, jband * ink_a);
@@ -2770,7 +2889,7 @@ void fragment()
 			keep = 1.0;
 		}
 	}
-	COLOR = vec4(texel, alpha * keep);
+	COLOR = vec4(texel, alpha * keep * (1.0 - f_flat_cut));
 	}
 	if (ovl_opacity > 0.0)
 	{
@@ -3186,7 +3305,8 @@ func _sync_shape(node, key: String, cfg) -> void:
 	var gcfg = full.duplicate()
 	for k in ["shade", "light", "shade_on"]:
 		gcfg.erase(k)
-	var sig = _signature(node, mat, gcfg) + "|" + str(node.get_global_transform()) + "|" + str(node.is_inside_tree())
+	st["flook"] = _flat_look(node, full)
+	var sig = _signature(node, mat, gcfg) + "|" + str(node.get_global_transform()) + "|" + str(node.is_inside_tree()) + "|" + st["flook"]
 	var lsig = str([full["shade"], full["light"], full["shade_on"], _global_light()])
 	st["xform"] = node.get_global_transform()
 	st["merge"] = null
@@ -3244,7 +3364,7 @@ func _cheap_key(node, mat: ShaderMaterial, cfg) -> Array:
 	var tex = mat.get_shader_param("albedo")
 	var p = node.get_parent()
 	return [hash(cfg), hash(node.polygon), node.get_global_transform(), rot,
-		tex.get_instance_id() if tex != null else 0, node.z_index,
+		tex.get_instance_id() if tex != null else 0, node.color, node.z_index,
 		p.z_index if p is Node2D else 0, node.get_index() if p != null else -1,
 		node.is_inside_tree(), _light_hash]
 
@@ -3284,11 +3404,45 @@ func _find_merge_partner(node, key: String):
 		var prot = 0.0
 		if pn.material is ShaderMaterial and pn.material.get_shader_param("rotation") != null:
 			prot = float(pn.material.get_shader_param("rotation"))
+		var flook = _flat_look(pn, f[2])
 		lst.append({"poly": _roof_poly(pn, f[2]), "cfg": f[2], "xf": xf, "tex": ptex, "rot": prot,
-			"pxf": pn.get_global_transform()})
-		sig += "%.3f|%s|%s|%s|%d|%.4f;" % [_poly_hash(pn.polygon), str(xf), str(pn.get_global_transform()), str(f[2]),
-			ptex.get_instance_id() if ptex != null else 0, prot]
+			"pxf": pn.get_global_transform(), "flook": flook})
+		sig += "%.3f|%s|%s|%s|%d|%.4f|%s;" % [_poly_hash(pn.polygon), str(xf), str(pn.get_global_transform()), str(f[2]),
+			ptex.get_instance_id() if ptex != null else 0, prot, flook]
 	return {"list": lst, "sig": sig}
+
+
+# Flat Roof: what the flat part of a roof looks like (texture, its settings,
+# recolor, shape colour), "" without one. Merged roofs with the same look
+# share one flat part (no edge where their flat parts meet).
+const FLAT_LOOK_KEYS = ["flat_src", "flat_rot", "flat_scale", "recolor", "recolor_on",
+	"all_bright", "all_hue", "all_sat", "flat_bright", "flat_hue", "flat_sat"]
+
+func _flat_look(node, cfg: Dictionary) -> String:
+	var full = _full_cfg(cfg)
+	var mode = int(full["mode"])
+	if not bool(full["flat_on"]) or (mode == MODE_FILL and not bool(full["mirror"])):
+		return ""
+	var mat = node.material
+	if not (mat is ShaderMaterial) or mat.shader != _shader:
+		return ""
+	var parts = []
+	for k in FLAT_LOOK_KEYS:
+		parts.append(full[k])
+	var tex = mat.get_shader_param("albedo")
+	parts.append(tex.get_instance_id() if tex != null else 0)
+	parts.append(mat.get_shader_param("rotation"))
+	parts.append(node.color)
+	parts.append(mat.get_shader_param("custom_color"))
+	parts.append(mat.get_shader_param("use_wear"))
+	parts.append(mat.get_shader_param("ct_on"))
+	if int(full["flat_src"]) == 1:
+		parts.append(full["flat_pattern"])
+	else:
+		# (the roof texture's rows: its scale and repeat point too)
+		for k in ["scale", "repeat", "edge"]:
+			parts.append(full[k])
+	return str(parts)
 
 
 func _sort_by_first_desc(a, b) -> bool:
@@ -3465,7 +3619,7 @@ func _update_skirt(node, mat: ShaderMaterial, cfg: Dictionary, st: Dictionary = 
 	var bkey = str([hash(node.polygon), full["mode"], full["apex_on"], full["apex_x"], full["apex_y"],
 		node.get_global_transform() if full["apex_on"] and full["apex_lock"] else null,
 		full["edge"], full["pitch"], full["mirror"], full["round_ends"], full["seams"], full["merge_height"],
-		full["valley_width"], full["valley_opacity"],
+		full["valley_width"], full["valley_opacity"], full["flat_on"], full["flat_size"], st.get("flook", ""),
 		mat.get_shader_param("rotation"), tex.get_instance_id() if tex != null else 0,
 		m.get("sig", "") if m != null else ""])
 	var sk = node.get_node_or_null(SKIRT_NAME)
@@ -4207,6 +4361,10 @@ func update_material(mat: ShaderMaterial, poly: PoolVector2Array, cfg: Dictionar
 		_update_fill(mat, poly, cfg, info)
 		_set_edges(mat, poly, _area_centroid(poly), st)
 	_set_flat(mat, poly, cfg, info, mode)
+	var fxf: Transform2D = st.get("xform", Transform2D.IDENTITY)
+	mat.set_shader_param("flat_ax", fxf.x)
+	mat.set_shader_param("flat_ay", fxf.y)
+	mat.set_shader_param("flat_origin", fxf.origin)
 
 
 # Flat Roof: flat part, its size and texture.
@@ -4543,7 +4701,10 @@ func _set_merge(mat: ShaderMaterial, cfg: Dictionary, st: Dictionary) -> void:
 				fcap = pf * ref_d * pscale
 			else:
 				fcap = pf * _flat_hmax(poly, pcfg, pmode, vmax, vmin, size.y) * pscale
-		img.set_pixel(6, r0, Color(fcap, 0.0, 0.0, 0.0))
+		# (y: its flat part looks the same as this roof's: they are one)
+		var own_look = str(st.get("flook", ""))
+		var same = fcap >= 0.0 and own_look != "" and str(e.get("flook", "")) == own_look
+		img.set_pixel(6, r0, Color(fcap, 1.0 if same else 0.0, 0.0, 0.0))
 		var ei = _edges_image(poly, n)
 		ei.lock()
 		for i in range(n):
@@ -7400,7 +7561,7 @@ func _on_reset_pressed(section: String, field: String) -> void:
 		_rc_show(section)
 		_apply_fields(section, fields)
 		return
-	var v = float(RESET_VALUES.get(field, DEFAULT_CFG.get(field, VIRTUAL_DEFAULTS.get(field, 100.0))))
+	var v = float(DEFAULT_CFG.get(field, VIRTUAL_DEFAULTS.get(field, 100.0)))
 	_updating_ui = true
 	_set_ctl(c[field], v * 100.0 if field == "shade" else v)
 	_updating_ui = false
