@@ -1,5 +1,15 @@
 ROOF BUILDER
 
+1.4.0
+NEW:
+- Added Slope (Hip, Gap Free): Straight, Broken or Curved
+- Added Break Seam (Broken): the line along the break has its own style, under or over the hips
+
+FIXED:
+- Fixed Centered roofs with a Profile (Dome...) drawn straight on polygons of less than 16 points with Soft seams or Ridge Caps
+- Fixed the first texture of the Auto Roof Library turning the roof white in the Select Tool, with Unofficial Patch
+
+
 1.3.3
 NEW:
 - Merged Flat Roofs share one flat part: when two merged roofs have flat parts with the same texture and settings, their flat parts join into one

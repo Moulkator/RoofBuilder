@@ -56,6 +56,10 @@ const PROFILE_LUT_N = 256
 # Extra rows where a curved profile is steep (1 = none).
 const PROFILE_ROW_GAMMA = 1.5
 const PROFILE_ROW_GAMMA_SPIRE = 2.5
+# Slope (Hip, Gap Free with Two Slopes).
+const SLOPE_STRAIGHT = 0
+const SLOPE_BROKEN = 1
+const SLOPE_CURVED = 2
 const SEAMS_NONE = 0
 const SEAMS_LINE = 1
 const SEAMS_SOFT = 2
@@ -67,10 +71,11 @@ const RC_CAPS = 2
 const RC_HIP = 3
 const RC_RIDGE = 4
 const RC_FLAT = 5
+const RC_BREAK = 6
 # (All Roof: its own values, added to each part's)
-const RC_PARTS = [["all"], ["tile"], ["hip", "ridge"], ["hip"], ["ridge"], ["flat"]]
+const RC_PARTS = [["all"], ["tile"], ["hip", "ridge"], ["hip"], ["ridge"], ["flat"], ["break"]]
 const RC_KEYS = ["all_bright", "all_hue", "all_sat", "tile_bright", "tile_hue", "tile_sat", "hip_bright", "hip_hue", "hip_sat",
-	"ridge_bright", "ridge_hue", "ridge_sat", "flat_bright", "flat_hue", "flat_sat"]
+	"ridge_bright", "ridge_hue", "ridge_sat", "flat_bright", "flat_hue", "flat_sat", "break_bright", "break_hue", "break_sat"]
 # Settings of a slider standing for others (see _linked): reset values.
 const VIRTUAL_DEFAULTS = {"cap_wsl": 100.0, "rc_bright": 0.0, "rc_hue": 0.0, "rc_sat": 0.0}
 # Cap Style Path: Path Tool textures as ridge / hip caps.
@@ -82,6 +87,7 @@ const MAX_MERGE = 8
 const SMOOTH_MIN_POINTS = 16
 const MAX_EDGES = 1024
 const CAP_SIM = 0.766        # Ridge Caps: faces turned by less (~40°) are one curved surface
+const RIB_SIDES = 16         # Broken / Curved Hip roofs: regular polygons up to this keep a ridge on every corner
 const MAX_CAP_ENDS = 32
 const ANALYSIS_COLUMNS = 128
 # Texture analyses kept between sessions (bump the version when the analysis changes).
@@ -104,6 +110,21 @@ const DEFAULT_CFG = {
 	"taper": true,
 	"profile": PROFILE_CONE,
 	"curve": 50.0,
+	"slope": SLOPE_STRAIGHT,
+	"break_pos": 35.0,
+	"break_str": 60.0,
+	"slope_curve": 75.0,
+	# Line along the break of a Broken slope (style 0: same as the ridges).
+	"break_seam": SEAMS_CAPS,
+	# (0 under the hips, 1 over)
+	"break_layer": 0,
+	"break_style": 0,
+	"break_path": "",
+	"break_width": 60.0,
+	"break_outline": 1,
+	"break_bright": 0.0,
+	"break_hue": 0.0,
+	"break_sat": 0.0,
 	"size_link": false,
 	"soft_seams": true,
 	"pitch": 0.0,
@@ -289,6 +310,29 @@ uniform vec2 flat_origin = vec2(0.0);
 uniform bool profile_on = false;
 // Slope length of the profile / radius: more rows where the slope is long.
 uniform float profile_len = 1.0;
+// Slope (Hip, Gap Free; see slope_at): distance from the eave
+// to the top, number of rows compared with a straight slope, Broken: where
+// the break is (share of the way up, < 0: none).
+uniform bool slope_on = false;
+uniform float slope_h = 100.0;
+uniform float slope_len = 1.0;
+uniform float slope_break = -1.0;
+// The line along the break (under the ridges and hips, or over: break_over): 0 none, 1 line,
+// 2 soft, 3 a row of caps with its own settings.
+uniform int break_seam = 3;
+uniform bool break_over = false;
+uniform int break_style = 2;
+// Texture of its strips (break_style 3): 0 cap_hip_tex, 1 cap_ridge_tex,
+// 2 aux_tex (no sampler of its own: see aux_tex).
+uniform int break_slot = 1;
+uniform vec2 break_vis = vec2(0.0, 1.0);
+uniform float break_ink = 0.0;
+uniform float break_scale = 0.6;
+uniform float break_base = 64.0;
+uniform int break_outline = 1;
+uniform vec3 tone_break = vec3(1.0, 0.0, 1.0);
+// Ridge Caps: faces turned by less (cosine) are one curved surface.
+uniform float cap_sim = 0.766;
 // Seams set to None: no ink line / shadow on hard ridge and hip lines.
 uniform bool seam_lines = true;
 // Size of the ink lines and seam shadows (texels): the tile row height, or a
@@ -328,6 +372,8 @@ uniform int merge_lut_n = 512;
 // Valley shadow where two merged roofs meet: same strength and fade on both
 // roofs.
 uniform float valley_strength = 0.35;
+// Off: the valley shadow on this roof is drawn by own_mode.
+uniform bool valley_own = true;
 // Width of the ink line on the junction (1 = default, 0 = none).
 uniform float junction_ink = 1.0;
 // Width of the valley shadow where two merged roofs meet (both sides).
@@ -338,10 +384,12 @@ uniform float merge_raise = 0.0;
 // a small texture (bake_mode, in its own Viewport), then a rectangle behind
 // the shape (skirt_mode) darkens the roof below with it.
 uniform bool skirt_mode = false;
+uniform bool own_mode = false;
 uniform bool bake_mode = false;
 uniform float skirt_w = 30.0;
 uniform int bake_n = 64;
-// skirt_mode: the baked coverage; otherwise the Flat Roof pattern. (One
+// skirt_mode: the baked coverage; otherwise the Flat Roof pattern or the
+// texture of the caps along a Broken slope (break_slot 2). (One
 // sampler for both: Godot keeps few texture units for a shader on macOS.)
 uniform sampler2D aux_tex : hint_black;
 uniform vec2 bake_pos = vec2(0.0);
@@ -454,6 +502,84 @@ vec4 profile_at(float x)
 	return mix(texelFetch(lut, ivec2(i0, 2), 0), texelFetch(lut, ivec2(i1, 2), 0), fx - float(i0));
 }
 
+// Profile: row position of t (0 .. full, rows of a cone), its slope in g.
+float profile_rows(float t, float full, float e0, out float g)
+{
+	if (t <= e0)
+	{
+		// Eave band: same slope as the rim, so the shading reaches the tile
+		// tips.
+		g = profile_at(0.0).g;
+		return t;
+	}
+	vec4 pf = profile_at(clamp((t - e0) / (full - e0), 0.0, 1.0));
+	g = pf.g;
+	return e0 + (full * profile_len - e0) * pf.r;
+}
+
+// Slope (Hip, Gap Free with Two Slopes: Broken / Curved): row 2 of lut at x =
+// share of the way from the eave to the top (seen from above). r: rows,
+// g: steepness (shading), b: rows per unit, a: height.
+vec4 slope_at(float x)
+{
+	float fx = clamp(x, 0.0, 1.0) * (PROFILE_N - 1.0);
+	int i0 = int(floor(fx));
+	int i1 = min(i0 + 1, int(PROFILE_N) - 1);
+	return mix(texelFetch(lut, ivec2(i0, 2), 0), texelFetch(lut, ivec2(i1, 2), 0), fx - float(i0));
+}
+
+// The eave band (cut-outs, shadow under the tiles) keeps its width.
+float slope_e0()
+{
+	float eb = eave_band * pitch_scale;
+	return slope_h * pitch_scale > eb * 2.0 ? eb : 0.0;
+}
+
+float slope_x(float t)
+{
+	float e0 = slope_e0();
+	return clamp((t - e0) / max(slope_h * pitch_scale - e0, 0.001), 0.0, 1.0);
+}
+
+// Row position of t (distance from the eave, seen from above).
+float slope_rows(float t)
+{
+	float e0 = slope_e0();
+	return t <= e0 ? t : e0 + (slope_h * pitch_scale * slope_len - e0) * slope_at(slope_x(t)).r;
+}
+
+// The other way round.
+float slope_unrows(float r)
+{
+	float lo = 0.0;
+	float hi = slope_h * pitch_scale;
+	for (int i = 0; i < 12; i++)
+	{
+		float m = (lo + hi) * 0.5;
+		if (slope_rows(m) < r)
+		{
+			lo = m;
+		}
+		else
+		{
+			hi = m;
+		}
+	}
+	return (lo + hi) * 0.5;
+}
+
+// Height of this roof above its visible eave, t from its eave.
+float slope_height(float t)
+{
+	float d = t - own_vis;
+	if (!slope_on || d <= 0.0)
+	{
+		return d;
+	}
+	float full = max(slope_h * pitch_scale - own_vis, 0.001);
+	return full * slope_at(d / full).a;
+}
+
 // Taper: tiles in course kf (courses are the rings at a constant fraction
 // of the way to the top, one texture row high; the eave's partial course is
 // merged into the first one so the eave tiles are never cut).
@@ -501,6 +627,22 @@ float round_end_t(vec2 b, float v_hi, float v_lo, bool rs, bool re, float x0, fl
 	// Half an ellipse: ra along the ridge (shorter than rr on short roofs).
 	float rho = length(vec2((b.x - xc) / max(ra, 0.001), (b.y - (v_hi + v_lo) * 0.5) / max(rr, 0.001)));
 	return rho > 1.0 ? -1.0 : (1.0 - rho) * rr;
+}
+
+// Height of a merged roof above its visible eave (vis), hm from its eave;
+// full: its top, for a Broken or Curved slope (height table: row r0 + 1).
+float merge_slope(float hm, float vis, float full, int r0)
+{
+	float d = hm - vis;
+	if (full <= 0.0 || d <= 0.0)
+	{
+		return d;
+	}
+	float f = max(full - vis, 0.001);
+	float x = clamp(d / f, 0.0, 1.0) * float(merge_lut_n - 1);
+	int i0 = int(floor(x));
+	int i1 = min(i0 + 1, merge_lut_n - 1);
+	return f * mix(texelFetch(merge_data, ivec2(i0, r0 + 1), 0).x, texelFetch(merge_data, ivec2(i1, r0 + 1), 0).x, x - float(i0));
 }
 
 // Height of merged roof pi at v, from its visible eave, in the same units as
@@ -629,7 +771,7 @@ float merge_height(vec2 v, int pi, out float fd)
 		}
 		hm = min(hm, fct);
 	}
-	return hm - p0.w;
+	return merge_slope(hm, p0.w, p6.w, r0);
 }
 
 // Half width of the ridge around the flat part (as cap_hw(true, -1.0)), or
@@ -915,7 +1057,7 @@ bool roof_drawn(vec2 p)
 		return false;
 	}
 	float ftop = flat_top_h();
-	float ho = min(hr, ftop) - own_vis;
+	float ho = slope_height(min(hr, ftop));
 	if (ho < 0.0)
 	{
 		return false;
@@ -954,6 +1096,56 @@ float valley_fade(float x)
 	return x * x * (3.0 - 2.0 * x);
 }
 
+// From c, the share of a disc of radius skirt_w on the other side of a line
+// (at most 0.5): how near that line is (1 on it, 0 at skirt_w from it).
+float line_near(float c)
+{
+	if (c >= 0.5)
+	{
+		return 1.0;
+	}
+	float lo = 0.0;
+	float hi = 1.0;
+	for (int i = 0; i < 10; i++)
+	{
+		float u = (lo + hi) * 0.5;
+		float f = (acos(u) - u * sqrt(1.0 - u * u)) / 3.14159265;
+		if (f > c)
+		{
+			lo = u;
+		}
+		else
+		{
+			hi = u;
+		}
+	}
+	return 1.0 - (lo + hi) * 0.5;
+}
+
+// The valley shadow on this roof itself (own_mode, drawn above the shape),
+// from the same bake: Broken / Curved slopes, whose heights do not tell how
+// far the junction line is.
+vec4 own_shadow(vec2 v)
+{
+	vec4 bk = textureLod(aux_tex, (v - bake_pos) / bake_size, 0.0);
+	float c = 1.0 - bk.r;
+	// (bk.a: 0 while the bake has not been drawn yet)
+	if (bk.a < 0.5 || c <= 0.004 || !roof_drawn(v))
+	{
+		return vec4(0.0);
+	}
+	float pfd;
+	float hb = merge_height_all(v, -100000000.0, pfd);
+	if (hb < 0.0 || pfd > 0.0)
+	{
+		return vec4(0.0);
+	}
+	float k = pfd > -10000000.0 ? 1.0 - flat_edge_near(pfd) : 1.0;
+	// Fades out toward the eave of the roof below: none past it.
+	k *= smoothstep(0.0, skirt_w * 1.5, hb);
+	return vec4(0.0, 0.0, 0.0, valley_strength * valley_fade(line_near(c)) * k);
+}
+
 vec4 skirt_shadow(vec2 v)
 {
 	float c = textureLod(aux_tex, (v - bake_pos) / bake_size, 0.0).r;
@@ -977,26 +1169,7 @@ vec4 skirt_shadow(vec2 v)
 	// c = share of a disc of radius skirt_w covered by the roof above: back
 	// to the distance from its edge, so this side fades exactly like the
 	// other one (valley_fade).
-	float x = 1.0;
-	if (c < 0.5)
-	{
-		float lo = 0.0;
-		float hi = 1.0;
-		for (int i = 0; i < 10; i++)
-		{
-			float u = (lo + hi) * 0.5;
-			float f = (acos(u) - u * sqrt(1.0 - u * u)) / 3.14159265;
-			if (f > c)
-			{
-				lo = u;
-			}
-			else
-			{
-				hi = u;
-			}
-		}
-		x = 1.0 - (lo + hi) * 0.5;
-	}
+	float x = line_near(c);
 	// Nothing deep under the drawn part itself (it would show through
 	// translucent textures).
 	return vec4(0.0, 0.0, 0.0, valley_strength * valley_fade(x) * (1.0 - smoothstep(0.8, 0.97, c)) * sk_k);
@@ -1306,44 +1479,82 @@ vec3 tone3(vec3 c, vec3 k)
 	return c;
 }
 
-// Recolor of the caps: the ridges' or the hips'.
-vec3 cap_tone(vec3 c, bool is_ridge)
+// Kinds of caps.
+const int CAP_HIP = 0;
+const int CAP_RIDGE = 1;
+const int CAP_BREAK = 2;
+
+// Recolor of the caps, per kind.
+vec3 cap_tone(vec3 c, int kind)
 {
-	return tone3(c, is_ridge ? tone_ridge : tone_hip);
+	return tone3(c, kind == CAP_BREAK ? tone_break : (kind == CAP_RIDGE ? tone_ridge : tone_hip));
 }
 
-// Half width of a cap (ridge or hip), in local pixels.
-
-float cap_hw(bool is_ridge, float cosn)
+// Roof Tool strips: which texture a kind uses (see break_slot), its size.
+int strip_slot(int kind)
 {
-	if (cap_style == 3)
+	return kind == CAP_BREAK ? break_slot : kind;
+}
+
+vec2 strip_size(int kind)
+{
+	int sl = strip_slot(kind);
+	if (sl == 2)
+	{
+		return vec2(textureSize(aux_tex, 0));
+	}
+	return vec2(sl == 1 ? textureSize(cap_ridge_tex, 0) : textureSize(cap_hip_tex, 0));
+}
+
+vec2 strip_vis(int kind)
+{
+	return kind == CAP_BREAK ? break_vis : (kind == CAP_RIDGE ? cap_ridge_vis : cap_hip_vis);
+}
+
+// Half width of a cap, in local pixels.
+float cap_hw(int kind, float cosn)
+{
+	float sc = kind == CAP_BREAK ? break_scale : (kind == CAP_RIDGE ? cap_scale : cap_scale_hip);
+	if ((kind == CAP_BREAK ? break_style : cap_style) == 3)
 	{
 		// Roof Tool strips: as wide as they are tall (as DD draws them).
-		vec2 ps = vec2(is_ridge ? textureSize(cap_ridge_tex, 0) : textureSize(cap_hip_tex, 0));
-		return max(ps.y, 2.0) * 0.5 * (is_ridge ? cap_scale : cap_scale_hip);
+		return max(strip_size(kind).y, 2.0) * 0.5 * sc;
 	}
-	return cap_base * mix(0.8, 1.15, clamp(-cosn, 0.0, 1.0)) * (is_ridge ? cap_scale : cap_scale_hip) * 0.5;
+	return (kind == CAP_BREAK ? break_base : cap_base) * mix(0.8, 1.15, clamp(-cosn, 0.0, 1.0)) * sc * 0.5;
 }
 
 // Half width of the visible part of a cap (Roof Tool strips: without their
 // transparent margins).
-float cap_vhw(bool is_ridge, float hw)
+float cap_vhw(int kind, float hw)
 {
-	if (cap_style == 3)
+	if ((kind == CAP_BREAK ? break_style : cap_style) == 3)
 	{
-		vec2 vis = is_ridge ? cap_ridge_vis : cap_hip_vis;
+		vec2 vis = strip_vis(kind);
 		return max(vis.y - vis.x, 0.04) * hw;
 	}
 	return hw;
 }
 
-vec4 cap_piece(float a, float sx, float et, vec2 across, vec2 end_dir, float hw, vec4 tint, vec2 size, float cpx, inout float shadow, bool is_ridge)
+// Which way a cap leans, for the light: its sides, its rounded end, the line
+// itself (tilt). Limited, or the ends on the shadow side turn black.
+vec2 cap_lean(vec2 side, vec2 end, vec2 tilt)
 {
+	vec2 l = side + end * 0.3 + tilt;
+	float n = length(l);
+	return length(tilt) > 0.0 && n > 0.75 ? l * 0.75 / n : l;
+}
+
+// stretch: how much closer together its tiles are along the line; tilt:
+// lean of the line itself, for the light (both: Broken / Curved slope).
+vec4 cap_piece(float a, float sx, float et, vec2 across, vec2 end_dir, float hw, vec4 tint, vec2 size, float cpx, inout float shadow, int kind, float stretch, vec2 tilt)
+{
+	int c_style = kind == CAP_BREAK ? break_style : cap_style;
+	int c_outline = kind == CAP_BREAK ? break_outline : cap_outline;
 	float r = length(vec2(sx, max(et, 0.0)));
-	if (cap_style == 3 && cap_outline != 2)
+	if (c_style == 3 && c_outline != 2)
 	{
 		// Roof Tool strip: shadow around its visible part.
-		vec2 vis = is_ridge ? cap_ridge_vis : cap_hip_vis;
+		vec2 vis = strip_vis(kind);
 		float vh = max((vis.y - vis.x) * 0.5, 0.02);
 		float vv = ((0.5 + 0.5 * sx) - (vis.x + vis.y) * 0.5) / vh;
 		float rv = length(vec2(vv, max(et, 0.0) * 0.5 / vh));
@@ -1357,7 +1568,7 @@ vec4 cap_piece(float a, float sx, float et, vec2 across, vec2 end_dir, float hw,
 	{
 		// Small shadow beside the cap (none when it fades out: Blurred, and
 		// none for Roof Tool strips: they get one from their own shape).
-		if (cap_outline != 2 && cap_style != 3)
+		if (c_outline != 2 && c_style != 3)
 		{
 			shadow = max(shadow, 1.0 - clamp((r - 1.0) / 0.6, 0.0, 1.0));
 		}
@@ -1365,16 +1576,16 @@ vec4 cap_piece(float a, float sx, float et, vec2 across, vec2 end_dir, float hw,
 	}
 	vec2 cuv;
 	float k_len;
-	if (cap_style == 3)
+	if (c_style == 3)
 	{
 		// The roof's own ridge / hip strip, laid along the line.
-		vec2 ps = vec2(is_ridge ? textureSize(cap_ridge_tex, 0) : textureSize(cap_hip_tex, 0));
+		vec2 ps = strip_size(kind);
 		float k = ps.y / (2.0 * hw);
 		vec2 puv = vec2(a * k / ps.x, 0.5 + 0.5 * sx);
-		float lod = max(log2(cpx * k), 0.0);
+		float lod = max(log2(cpx * k * stretch), 0.0);
 		// Rounded end: a half circle as wide as the strip's visible part,
 		// with a dark line as thick as the one along its sides.
-		vec2 vs = is_ridge ? cap_ridge_vis : cap_hip_vis;
+		vec2 vs = strip_vis(kind);
 		float vhs = max((vs.y - vs.x) * 0.5, 0.02);
 		float e_al = max(et, 0.0) * 0.5 / vhs;
 		float e_rv = length(vec2(((0.5 + 0.5 * sx) - (vs.x + vs.y) * 0.5) / vhs, e_al));
@@ -1385,7 +1596,12 @@ vec4 cap_piece(float a, float sx, float et, vec2 across, vec2 end_dir, float hw,
 			return vec4(0.0);
 		}
 		vec4 pc;
-		if (is_ridge)
+		int p_slot = strip_slot(kind);
+		if (p_slot == 2)
+		{
+			pc = textureLod(aux_tex, puv, lod);
+		}
+		else if (p_slot == 1)
 		{
 			pc = textureLod(cap_ridge_tex, puv, lod);
 		}
@@ -1394,30 +1610,30 @@ vec4 cap_piece(float a, float sx, float et, vec2 across, vec2 end_dir, float hw,
 			pc = textureLod(cap_hip_tex, puv, lod);
 		}
 		vec3 pcc = ct_on ? ct_colour(pc).rgb : pc.rgb * tint.rgb;
-		pcc = cap_tone(pcc, is_ridge);
+		pcc = cap_tone(pcc, kind);
 		if (shade > 0.0)
 		{
-			pcc *= shade_light(across * sx * 0.5 + end_dir * max(et, 0.0));
+			pcc *= shade_light(cap_lean(across * sx * 0.5, end_dir * max(et, 0.0), tilt));
 		}
 		float p_ink = max(ink_h * 0.03, cpx * 1.2);
-		if (cap_outline == 1)
+		if (c_outline == 1)
 		{
 			pcc *= mix(1.0, 0.15, 1.0 - smoothstep(p_ink * 0.5, p_ink, (1.0 - r) * hw));
 		}
-		float s_ink = (is_ridge ? cap_ridge_ink : cap_hip_ink) * 2.0 * hw;
+		float s_ink = (kind == CAP_BREAK ? break_ink : (kind == CAP_RIDGE ? cap_ridge_ink : cap_hip_ink)) * 2.0 * hw;
 		if (et > 0.0 && s_ink > 0.0)
 		{
 			s_ink = max(s_ink, cpx * 1.2);
 			pcc *= mix(1.0, 0.12, (1.0 - smoothstep(s_ink - cpx, s_ink, e_px)) * smoothstep(0.0, 0.4, e_al));
 		}
 		float pk = clamp((1.0 - r) * hw / cpx + 0.5, 0.0, 1.0) * pc.a * e_k;
-		if (cap_outline == 2)
+		if (c_outline == 2)
 		{
 			pk *= smoothstep(0.0, 0.55, 1.0 - r);
 		}
 		return vec4(pcc, pk);
 	}
-	if (cap_style == 1)
+	if (c_style == 1)
 	{
 		// One tile column turned along the line, fitted to the width.
 		float col_w = tile_n > 0.0 ? size.x / tile_n : max(row_h, 1.0);
@@ -1432,22 +1648,22 @@ vec4 cap_piece(float a, float sx, float et, vec2 across, vec2 end_dir, float hw,
 		float cy = row_y0 + (0.5 - 0.5 * sx) * rh;
 		cuv = vec2(a / k_len / size.x, band_start + mod(cy - band_start, band));
 	}
-	vec4 cap = textureLod(albedo, vec2(cuv.x, cuv.y / size.y), max(log2(cpx / k_len), 0.0));
+	vec4 cap = textureLod(albedo, vec2(cuv.x, cuv.y / size.y), max(log2(cpx * stretch / k_len), 0.0));
 	vec3 cc = ct_on ? ct_colour(cap).rgb : cap.rgb * tint.rgb;
-	cc = cap_tone(cc, is_ridge);
+	cc = cap_tone(cc, kind);
 	// Rounded: darker toward its sides and end, lit across.
 	cc *= 1.0 - 0.3 * r * r;
 	if (shade > 0.0)
 	{
-		cc *= shade_light(across * sx + end_dir * max(et, 0.0));
+		cc *= shade_light(cap_lean(across * sx, end_dir * max(et, 0.0), tilt));
 	}
 	float c_ink = max(ink_h * 0.03, cpx * 1.2);
-	if (cap_outline == 1)
+	if (c_outline == 1)
 	{
 		cc *= mix(1.0, 0.15, 1.0 - smoothstep(c_ink * 0.5, c_ink, (1.0 - r) * hw));
 	}
 	float ck = clamp((1.0 - r) * hw / cpx + 0.5, 0.0, 1.0) * smoothstep(0.3, 0.7, cap.a);
-	if (cap_outline == 2)
+	if (c_outline == 2)
 	{
 		// Blurred: the cap fades out toward its sides and ends.
 		ck *= smoothstep(0.0, 0.55, 1.0 - r);
@@ -1506,8 +1722,8 @@ float cap_face_d(vec2 v, int i, out bool virt)
 	bool side_a = dot(v - e.xy, nb.xy + dn) > 0.0;
 	bool side_b = dot(v - e.zw, dn + nb.zw) < 0.0;
 	bool ext = (h >= 0.0 && h <= 1.0)
-		|| (inner && h < 0.0 && fl.z > 0.5 && (dot(nb.xy, dn) <= 0.766 || side_a))
-		|| (inner && h > 1.0 && fl.w > 0.5 && (dot(dn, nb.zw) <= 0.766 || side_b));
+		|| (inner && h < 0.0 && fl.z > 0.5 && (dot(nb.xy, dn) <= cap_sim || side_a))
+		|| (inner && h > 1.0 && fl.w > 0.5 && (dot(dn, nb.zw) <= cap_sim || side_b));
 	virt = ext && ((h < 0.0 && !side_a) || (h > 1.0 && !side_b));
 	if (!ext && ((h < 0.0 && fl.z > 0.5) || (h > 1.0 && fl.w > 0.5)))
 	{
@@ -1527,11 +1743,11 @@ bool cap_holds(vec2 q, int i)
 	vec2 dn = normalize(ab);
 	float h = dot(q - e.xy, ab) / max(dot(ab, ab), 0.000001);
 	bool inner = dot(q - e.xy, fl.xy) <= 0.0;
-	if (h < 0.0 && fl.z > 0.5 && dot(nb.xy, dn) <= 0.766 && !(inner && dot(q - e.xy, nb.xy + dn) > 0.0))
+	if (h < 0.0 && fl.z > 0.5 && dot(nb.xy, dn) <= cap_sim && !(inner && dot(q - e.xy, nb.xy + dn) > 0.0))
 	{
 		return false;
 	}
-	if (h > 1.0 && fl.w > 0.5 && dot(dn, nb.zw) <= 0.766 && !(inner && dot(q - e.zw, dn + nb.zw) < 0.0))
+	if (h > 1.0 && fl.w > 0.5 && dot(dn, nb.zw) <= cap_sim && !(inner && dot(q - e.zw, dn + nb.zw) < 0.0))
 	{
 		return false;
 	}
@@ -1613,7 +1829,8 @@ vec4 crease_cap(vec2 v, int i, int j, bool end_on, vec2 end_p, vec2 end_dir, vec
 		return vec4(0.0);
 	}
 	float cosn = dot(fi.xy, fj.xy);
-	float hw = cap_hw(cosn < -0.7, cosn);
+	int kind = cosn < -0.7 ? CAP_RIDGE : CAP_HIP;
+	float hw = cap_hw(kind, cosn);
 	float dd = dot(ej.xy - v, fj.xy) - dot(ei.xy - v, fi.xy);
 	float s = dd / sqrt(l2);
 	if (abs(s) > hw * 1.7)
@@ -1631,6 +1848,8 @@ vec4 crease_cap(vec2 v, int i, int j, bool end_on, vec2 end_p, vec2 end_dir, vec
 	float o = i < j ? 1.0 : -1.0;
 	vec2 across = normalize(g) * o;
 	float a;
+	float stretch = 1.0;
+	vec2 tilt = vec2(0.0);
 	if (cosn < -0.7)
 	{
 		// Ridge: measured along the outline of one face (curved outlines
@@ -1645,7 +1864,27 @@ vec4 crease_cap(vec2 v, int i, int j, bool end_on, vec2 end_p, vec2 end_dir, vec
 	{
 		// Hip: laid from the eave corner up (its height over how fast it
 		// rises), so two hips meeting at the top match.
-		a = dot(ei.xy - q, fi.xy) / max(abs(dot(vec2(-across.y, across.x), fi.xy)), 0.2);
+		float hd = dot(ei.xy - q, fi.xy);
+		if (slope_on)
+		{
+			// Broken / Curved slope: the hip bends with it, its tiles get
+			// closer together (and lean more) where the roof is steep.
+			float ht = hd * pitch_scale;
+			vec4 hsl = slope_at(slope_x(ht));
+			stretch = max(hsl.b, 1.0);
+			float hg = hsl.g;
+			if (slope_break > 0.0)
+			{
+				// Broken: the light changes gradually across the break.
+				float he0 = slope_e0();
+				float hb = he0 + slope_break * (slope_h * pitch_scale - he0);
+				float hf = hw * 1.5 * pitch_scale;
+				hg = mix(slope_at(slope_break - 0.02).g, slope_at(slope_break + 0.02).g, smoothstep(-hf, hf, ht - hb));
+			}
+			tilt = (fi.xy + fj.xy) * 0.5 * hg;
+			hd = hd > 0.0 ? slope_rows(ht) / pitch_scale : (slope_e0() > 0.0 ? hd : hd * hsl.b);
+		}
+		a = hd / max(abs(dot(vec2(-across.y, across.x), fi.xy)), 0.2);
 	}
 	float et = end_on ? dot(q - end_p, end_dir) / hw : 0.0;
 	vec2 e_dir = end_dir;
@@ -1662,7 +1901,7 @@ vec4 crease_cap(vec2 v, int i, int j, bool end_on, vec2 end_p, vec2 end_dir, vec
 		if (dot(d_out, d_out) > 0.000001)
 		{
 			d_out = normalize(d_out);
-			float hv = cap_vhw(cosn < -0.7, hw);
+			float hv = cap_vhw(kind, hw);
 			if (cap_corner == 1)
 			{
 				// Centre of the round: its tip tip_len past the corner.
@@ -1698,7 +1937,7 @@ vec4 crease_cap(vec2 v, int i, int j, bool end_on, vec2 end_p, vec2 end_dir, vec
 	}
 	float sx = o * s / hw;
 	r = length(vec2(sx, max(et, 0.0)));
-	vec4 ck = cap_piece(a, sx, et, across, e_dir, hw, tint, size, cpx, shadow, cosn < -0.7);
+	vec4 ck = cap_piece(a, sx, et, across, e_dir, hw, tint, size, cpx, shadow, kind, stretch, tilt);
 	float own_ink = cap_style == 3 ? (cosn < -0.7 ? cap_ridge_ink : cap_hip_ink) : 0.0;
 	if (tip > 0.0 && cap_outline != 1 && own_ink <= 0.0)
 	{
@@ -1746,11 +1985,11 @@ bool cap_bridged(vec2 v, int a, int b, float db)
 		{
 			int f2 = (f + st + edge_count) % edge_count;
 			vec2 n2 = texelFetch(edges, ivec2(f2, 1), 0).xy;
-			if (f2 == b || dot(n2, nf) <= 0.766)
+			if (f2 == b || dot(n2, nf) <= cap_sim)
 			{
 				done = true;
 			}
-			else if (dot(n2, nb) > 0.766 && hip_face_d(v, f2) < db)
+			else if (dot(n2, nb) > cap_sim && hip_face_d(v, f2) < db)
 			{
 				found = true;
 				done = true;
@@ -1786,7 +2025,7 @@ bool cap_skip(vec2 v, int a, int b, float reach)
 			int f1 = int(rg.w + 0.5);
 			vec2 nx = texelFetch(edges, ivec2(int(rec.x + 0.5), 1), 0).xy;
 			vec2 ny = texelFetch(edges, ivec2(int(rec.y + 0.5), 1), 0).xy;
-			if ((dot(na, nx) > 0.766 && dot(nb, ny) > 0.766) || (dot(na, ny) > 0.766 && dot(nb, nx) > 0.766)
+			if ((dot(na, nx) > cap_sim && dot(nb, ny) > cap_sim) || (dot(na, ny) > cap_sim && dot(nb, nx) > cap_sim)
 				|| cap_in(a, f0, f1) || cap_in(b, f0, f1))
 			{
 				hit = true;
@@ -1830,7 +2069,7 @@ vec4 cap_tip_mode(vec2 v, vec4 tint, float cpx)
 	vec4 c_2 = vec4(0.0);
 	float r_1 = 100.0;
 	float r_2 = 100.0;
-	float reach = max(cap_hw(true, -1.0), cap_hw(false, 0.0)) * 3.0;
+	float reach = max(cap_hw(CAP_RIDGE, -1.0), cap_hw(CAP_HIP, 0.0)) * 3.0;
 	for (int c = 0; c < edge_count; c++)
 	{
 		vec4 e = texelFetch(edges, ivec2(c, 0), 0);
@@ -1870,9 +2109,86 @@ void vertex()
 	v_local = VERTEX;
 }
 
+// Broken slope: the line along the break (Break Seam), under the flat part,
+// under or over the ridges and hips (break_over).
+void draw_break(inout vec3 texel, inout float alpha, vec2 vp, float h_own, vec2 face_n, float flat_a, vec4 tint, vec2 size, float bpx, float ink_a)
+{
+	if (slope_on && slope_break > 0.0 && roof_mode != 2 && break_seam > 0)
+	{
+		float be0 = slope_e0();
+		float b_top = slope_h * pitch_scale;
+		float b_at = (be0 + slope_break * (b_top - be0)) / max(pitch_scale, 0.0001);
+		float bd = h_own / max(pitch_scale, 0.0001) - b_at;
+		if (!flat_on || b_at < (1.0 - flat_frac) * flat_hmax)
+		{
+			float bad = abs(bd);
+			if (break_seam == 3)
+			{
+				float bhw = cap_hw(CAP_BREAK, -1.0);
+				if (bad < bhw * 2.5)
+				{
+					float bsh = 0.0;
+					vec2 bn = length(face_n) > 0.0001 ? -normalize(face_n) : vec2(0.0, -1.0);
+					vec4 bc = cap_piece(flat_a, bd / bhw, -1.0, bn, vec2(0.0), bhw, tint, size, bpx, bsh, CAP_BREAK, 1.0, vec2(0.0));
+					texel *= 1.0 - (break_style == 3 ? 0.5 : 0.35) * bsh * bsh * smoothstep(0.6, 0.95, alpha);
+					if (bc.a > 0.0)
+					{
+						vec3 btb = texel;
+						texel = mix(texel, bc.rgb, bc.a);
+						// (over the eave's cut-outs too)
+						if (alpha < 1.0)
+						{
+							float bna = alpha + bc.a * (1.0 - alpha);
+							texel = (texel - btb * (1.0 - bc.a) * (1.0 - alpha)) / max(bna, 0.0001);
+							alpha = bna;
+						}
+						// Side Lines: cut by the outline, ink line there.
+						if (side_ink && edge_count > 0)
+						{
+							float b_ink = max(ink_h * 0.04, bpx * 1.5);
+							float bde = 100000000.0;
+							for (int i = 0; i < edge_count; i++)
+							{
+								vec4 e = texelFetch(edges, ivec2(i, 0), 0);
+								vec2 ab = e.zw - e.xy;
+								float h = clamp(dot(vp - e.xy, ab) / max(dot(ab, ab), 0.000001), 0.0, 1.0);
+								bde = min(bde, length(vp - e.xy - ab * h));
+							}
+							texel *= mix(1.0, 0.12, (1.0 - smoothstep(b_ink * 0.5, b_ink, bde)) * bc.a);
+						}
+					}
+				}
+			}
+			else if (break_seam == 2)
+			{
+				// Soft: a light crease.
+				float bw = max(ink_h * 0.25, bpx);
+				float bf = clamp(1.0 - bad / bw, 0.0, 1.0);
+				texel *= 1.0 - 0.3 * bf * bf * ink_a;
+			}
+			else
+			{
+				// Line: ink line, with a small shadow under it.
+				float b_ink2 = max(ink_h * 0.03, bpx);
+				float bsw = ink_h * 0.6;
+				if (bd < 0.0 && shade > 0.0)
+				{
+					float bf2 = clamp(1.0 - bad / bsw, 0.0, 1.0);
+					texel *= 1.0 - min(shade * 2.0, 1.0) * 0.3 * bf2 * bf2;
+				}
+				texel *= mix(1.0, 0.12, (1.0 - smoothstep(b_ink2 * 0.5, b_ink2, bad)) * ink_a);
+			}
+		}
+	}
+}
+
 void fragment()
 {
-	if (skirt_mode)
+	if (own_mode)
+	{
+		COLOR = own_shadow(v_local);
+	}
+	else if (skirt_mode)
 	{
 		COLOR = skirt_shadow(v_local);
 	}
@@ -1884,6 +2200,17 @@ void fragment()
 	{
 		float tpx = max(max(length(dFdx(v_local)), length(dFdy(v_local))), 0.0001);
 		COLOR = cap_tip_mode(v_local, COLOR, tpx);
+		if (merge_on)
+		{
+			// Not over a merged roof that rises higher there (the tips are
+			// at the height of this roof's eave).
+			float tip_fd;
+			float tip_hb = merge_height_all(v_local, -100000000.0, tip_fd);
+			if (tip_hb >= 0.0)
+			{
+				COLOR.a *= clamp((merge_raise - tip_hb) / tpx + 0.5, 0.0, 1.0);
+			}
+		}
 		if (cut_count > 0)
 		{
 			// Freeze Shape: no cap ends past the cuts.
@@ -1987,20 +2314,9 @@ void fragment()
 			// Curved slope: rows closer together where it is steep (domes:
 			// near the eave), farther apart where it is flat. The eave band
 			// keeps its width.
-			float e0 = (eb > 0.0 && full > eb * 2.0) ? eb : 0.0;
-			if (t > e0)
-			{
-				float uc = clamp((t - e0) / (full - e0), 0.0, 1.0);
-				vec4 pf = profile_at(uc);
-				t = e0 + (full * profile_len - e0) * pf.r;
-				face_n *= pf.g;
-			}
-			else
-			{
-				// Eave band: same slope as the rim, so the shading reaches
-				// the tile tips.
-				face_n *= profile_at(0.0).g;
-			}
+			float pg;
+			t = profile_rows(t, full, (eb > 0.0 && full > eb * 2.0) ? eb : 0.0, pg);
+			face_n *= pg;
 		}
 		// columns = texture repeats around the eave (outline / texture width).
 		// Counts are made in single tiles (tile_n tiles across the texture).
@@ -2095,6 +2411,7 @@ void fragment()
 			float rim_band = wall_min / pitch_scale * 1.2 + 2.0;
 			near_wall = d_wall < zone && d_rim > rim_band;
 		}
+		float h_facet = -1.0;
 		if (!smooth_shape && seam_soft > 0.0 && edge_count > 0)
 		{
 			// Pyramid faces = lower envelope of the edge planes: the face of
@@ -2115,7 +2432,16 @@ void fragment()
 			float ad1 = texelFetch(edges, ivec2(j1, 3), 0).x;
 			float wf = 0.5 * clamp(1.0 - (q2 - q1) * ad1 / seam_soft, 0.0, 1.0);
 			t = max(q1, 0.0) * d_ref * pitch_scale;
+			h_facet = t;
 			face_n = texelFetch(edges, ivec2(j1, 1), 0).xy;
+			float pe0 = (eb > 0.0 && full > eb * 2.0) ? eb : 0.0;
+			if (profile_on && full > 0.0)
+			{
+				// Curved slope of each facet.
+				float pg1;
+				t = profile_rows(t, full, pe0, pg1);
+				face_n *= pg1;
+			}
 			// Only one second sample: the facet seam wins over the loop seam
 			// when it is the stronger blend.
 			if (wf >= w2)
@@ -2123,6 +2449,12 @@ void fragment()
 				t2 = max(q2, 0.0) * d_ref * pitch_scale;
 				ux2 = ux;
 				face_n2 = texelFetch(edges, ivec2(j2, 1), 0).xy;
+				if (profile_on && full > 0.0)
+				{
+					float pg2;
+					t2 = profile_rows(t2, full, pe0, pg2);
+					face_n2 *= pg2;
+				}
 				w2 = wf;
 			}
 			else
@@ -2131,7 +2463,7 @@ void fragment()
 				face_n2 = face_n;
 			}
 		}
-		h_own = t;
+		h_own = h_facet >= 0.0 ? h_facet : t;
 		if (near_wall)
 		{
 			float rh = max(row_h, 1.0);
@@ -2267,8 +2599,12 @@ void fragment()
 					// so the tile edges stay square to the rim.
 					float rh = max(row_h, 1.0);
 					float t0 = mod(size.y - edge_shift - row_y0, rh);
-					float kf = max(floor((t - t0) / rh), 0.0);
+					float kf = max(floor(((slope_on ? slope_rows(t) : t) - t0) / rh), 0.0);
 					float t_mid = kf < 0.5 ? (t0 + rh) * 0.5 : t0 + (kf + 0.5) * rh;
+					if (slope_on)
+					{
+						t_mid = slope_unrows(t_mid);
+					}
 					float rho_k = max(1.0 - t_mid / (rr * pitch_scale), 0.25 * rh / rr);
 					float wtex = size.x * tex_scale;
 					// Angle on the ellipse: 0 at the near slope, pi at the far one.
@@ -2302,6 +2638,20 @@ void fragment()
 		// Flat part: where the roof rises past (1 - flat_frac) of its top.
 		flat_d = h_own / max(pitch_scale, 0.0001) - (1.0 - flat_frac) * flat_hmax;
 	}
+	if (slope_on && roof_mode != 2)
+	{
+		// Broken / Curved slope: rows closer together and stronger light
+		// where it is steep.
+		vec4 sl = slope_at(slope_x(t));
+		t = slope_rows(t);
+		face_n *= max(sl.g, 0.02);
+		lod += 0.5 * log2(max(sl.b, 1.0));
+		if (w2 > 0.0)
+		{
+			face_n2 *= max(slope_at(slope_x(t2)).g, 0.02);
+			t2 = slope_rows(t2);
+		}
+	}
 	vec4 original = roof_sample(ux, t, lod, size);
 	if (w2 > 0.0)
 	{
@@ -2316,7 +2666,7 @@ void fragment()
 	vec4 bcol = base_colour(original, COLOR, v_local);
 	vec3 texel = tone3(bcol.rgb, tone_tile);
 	float alpha = bcol.a;
-	if (shade > 0.0 && (roof_mode != 1 || mirror))
+	if (shade > 0.0 && (roof_mode != 1 || mirror || slope_on))
 	{
 		// Light of each face, blended across soft seams (the normals of two
 		// slopes can be opposite, so the light values are mixed, not them).
@@ -2381,6 +2731,11 @@ void fragment()
 		}
 		texel *= mix(1.0, 0.12, dark * ink_a);
 	}
+	float break_px = max(max(length(dx), length(dy)), 0.000001);
+	if (!break_over)
+	{
+		draw_break(texel, alpha, v_local, h_own, face_n, flat_a, COLOR, size, break_px, ink_a);
+	}
 	// Ink line + crease shadow along hard seams, like the merge cut.
 	vec2 sdx = dFdx(v_local);
 	vec2 sdy = dFdy(v_local);
@@ -2433,7 +2788,7 @@ void fragment()
 		vec4 cap_2 = vec4(0.0);
 		float r_1 = 100.0;
 		float r_2 = 100.0;
-		float hw_max = max(cap_hw(true, -1.0), cap_hw(false, 0.0));
+		float hw_max = max(cap_hw(CAP_RIDGE, -1.0), cap_hw(CAP_HIP, 0.0));
 		if (roof_mode == 3)
 		{
 			// The lines bounding this pixel's face: with the nearest face
@@ -2453,7 +2808,7 @@ void fragment()
 				vec2 ne = texelFetch(edges, ivec2(e, 1), 0).xy;
 				bool virt = false;
 				float de = 100000000.0;
-				if (e != fa && dot(ne, na) <= 0.766)
+				if (e != fa && dot(ne, na) <= cap_sim)
 				{
 					de = cap_face_d(v_local, e, virt);
 				}
@@ -2471,12 +2826,12 @@ void fragment()
 				{
 					if (de < d1)
 					{
-						if (b1 >= 0 && dot(n1, ne) <= 0.766)
+						if (b1 >= 0 && dot(n1, ne) <= cap_sim)
 						{
 							b2 = b1;
 							d2 = d1;
 						}
-						else if (b2 >= 0 && dot(texelFetch(edges, ivec2(b2, 1), 0).xy, ne) > 0.766)
+						else if (b2 >= 0 && dot(texelFetch(edges, ivec2(b2, 1), 0).xy, ne) > cap_sim)
 						{
 							b2 = -1;
 							d2 = 100000000.0;
@@ -2485,7 +2840,7 @@ void fragment()
 						d1 = de;
 						n1 = ne;
 					}
-					else if (de < d2 && dot(n1, ne) <= 0.766)
+					else if (de < d2 && dot(n1, ne) <= cap_sim)
 					{
 						b2 = e;
 						d2 = de;
@@ -2551,7 +2906,7 @@ void fragment()
 		{
 			// Gap Free, Two Slopes: one ridge along the shape, ending rounded
 			// at the centre of each round end.
-			float hw = cap_hw(true, -1.0);
+			float hw = cap_hw(CAP_RIDGE, -1.0);
 			vec2 gr = vec2(-sin(rotation) / size.x, cos(rotation) / size.y);
 			vec2 gn = normalize(gr);
 			vec2 along = vec2(-gn.y, gn.x);
@@ -2583,7 +2938,7 @@ void fragment()
 					}
 				}
 			}
-			vec4 ck = cap_piece(dot(v_local, along), sx, et, gn, end_dir, hw, COLOR, size, cpx, cap_sh, true);
+			vec4 ck = cap_piece(dot(v_local, along), sx, et, gn, end_dir, hw, COLOR, size, cpx, cap_sh, CAP_RIDGE, 1.0, vec2(0.0));
 			cap_keep(ck, length(vec2(sx, max(et, 0.0))), cap_1, r_1, cap_2, r_2);
 		}
 		texel *= 1.0 - (cap_style == 3 ? 0.5 : 0.35) * cap_sh * cap_sh * ink_a;
@@ -2641,6 +2996,10 @@ void fragment()
 			// (none on the caps' tips: they run on past the outline)
 			texel *= mix(1.0, 0.12, (1.0 - smoothstep(c_ink * 0.5, c_ink, de_min)) * max(cap_a - tip_k, 0.0));
 		}
+	}
+	if (break_over)
+	{
+		draw_break(texel, alpha, v_local, h_own, face_n, flat_a, COLOR, size, break_px, ink_a);
 	}
 	// Edge of the flat part (Centered): the outline shrunk toward the top,
 	// its true distance (the share along the rays from a moved top is not:
@@ -2756,7 +3115,7 @@ void fragment()
 			// roof's flat part is the nearer one (f_own < 1), its own ridge
 			// shows instead: this roof is cut along it, so the two ridges
 			// meet on a mitre line, each with its own direction.
-			float ehw = cap_hw(true, -1.0);
+			float ehw = cap_hw(CAP_RIDGE, -1.0);
 			float f_own = clamp((flat_d - m_pfd) / fpx + 0.5, 0.0, 1.0);
 			if (m_pfd > -10000000.0)
 			{
@@ -2766,7 +3125,7 @@ void fragment()
 			{
 				float esh = 0.0;
 				vec2 en = length(flat_en) > 0.5 ? flat_en : (length(face_n) > 0.0001 ? -normalize(face_n) : vec2(0.0, -1.0));
-				vec4 ec = cap_piece(flat_a, flat_d / ehw, -1.0, en, vec2(0.0), ehw, COLOR, size, fpx, esh, true);
+				vec4 ec = cap_piece(flat_a, flat_d / ehw, -1.0, en, vec2(0.0), ehw, COLOR, size, fpx, esh, CAP_RIDGE, 1.0, vec2(0.0));
 				ec.a *= f_own;
 				esh *= f_own;
 				texel *= 1.0 - (cap_style == 3 ? 0.5 : 0.35) * esh * esh * smoothstep(0.6, 0.95, alpha);
@@ -2838,7 +3197,7 @@ void fragment()
 		vec2 pdy = dFdy(v_local);
 		float px_w = max(max(length(pdx), length(pdy)), 0.000001);
 		float hb = m_hb;
-		float dh = (h_own - own_vis + merge_raise) - hb;
+		float dh = (slope_height(h_own) + merge_raise) - hb;
 		// Heights change by about 1-3 per unit (roof slopes): clamped, so the
 		// garbage derivatives on the shape's own border cannot make a far cut
 		// look close.
@@ -2861,7 +3220,7 @@ void fragment()
 			}
 			keep *= clamp(sd / px_w + 0.5, 0.0, 1.0);
 		}
-		if (kept && d_edge < valley_w)
+		if (valley_own && kept && d_edge < valley_w)
 		{
 			// Valley shadow on this roof too (the roof below gets the same
 			// one from the skirt): darkest on the line, fading out smoothly.
@@ -2903,7 +3262,7 @@ void fragment()
 var _shader: Shader = null
 var _tex_info := {}       # texture instance id -> analysis Dictionary
 var _states := {}         # "node-id-N" -> {"mat", "sig", "lut"}
-const TOOL_DEFAULTS = {"enabled": false, "mode": MODE_FILL, "mirror": false, "round_ends": 0, "merge": false, "seams": SEAMS_CAPS, "profile": PROFILE_CONE, "flat_on": false}
+const TOOL_DEFAULTS = {"enabled": false, "mode": MODE_FILL, "mirror": false, "round_ends": 0, "merge": false, "seams": SEAMS_CAPS, "profile": PROFILE_CONE, "slope": SLOPE_STRAIGHT, "flat_on": false}
 var _tool_cfg := TOOL_DEFAULTS.duplicate()   # Pattern Tool: next shapes (reset with every map)
 var _world_ref = null
 var _pruned := false
@@ -3013,7 +3372,7 @@ func _full_cfg(cfg) -> Dictionary:
 	out["mode"] = _valid_mode(int(out["mode"]))
 	for k in RC_KEYS + ["flat_size", "flat_rot", "flat_scale"]:
 		out[k] = float(out[k])
-	for k in ["curve", "repeat", "cap_width_hip", "cap_tip", "cap_fade", "cap_width", "edge", "u_offset", "merge_height", "valley_line", "valley_opacity", "valley_width", "scale", "ridge_offset", "pitch", "shade", "light", "apex_x", "apex_y"]:
+	for k in ["curve", "break_pos", "break_str", "break_width", "slope_curve", "repeat", "cap_width_hip", "cap_tip", "cap_fade", "cap_width", "edge", "u_offset", "merge_height", "valley_line", "valley_opacity", "valley_width", "scale", "ridge_offset", "pitch", "shade", "light", "apex_x", "apex_y"]:
 		out[k] = float(out[k])
 	for k in ["mirror", "taper", "soft_seams", "apex_on", "shade_on", "merge", "side_ink", "apex_lock", "ridge_caps", "size_link", "flat_on", "recolor"]:
 		out[k] = bool(out[k])
@@ -3022,6 +3381,15 @@ func _full_cfg(cfg) -> Dictionary:
 		out["seams"] = SEAMS_CAPS if out["ridge_caps"] else (SEAMS_SOFT if out["soft_seams"] else SEAMS_LINE)
 	out["seams"] = int(clamp(int(out["seams"]), SEAMS_NONE, SEAMS_CAPS))
 	out["profile"] = int(clamp(int(out["profile"]), PROFILE_CONE, PROFILE_ONION))
+	out["slope"] = int(clamp(int(out["slope"]), SLOPE_STRAIGHT, SLOPE_CURVED))
+	# Break Seam: not set yet, like Seams.
+	if not (cfg is Dictionary and cfg.has("break_seam")):
+		out["break_seam"] = out["seams"]
+	out["break_seam"] = int(clamp(int(out["break_seam"]), SEAMS_NONE, SEAMS_CAPS))
+	out["break_layer"] = int(clamp(int(out["break_layer"]), 0, 1))
+	out["break_style"] = int(clamp(int(out["break_style"]), 0, CAP_PATH))
+	out["break_path"] = str(out["break_path"])
+	out["break_outline"] = int(clamp(int(out["break_outline"]), 0, 2))
 	out["soft_seams"] = out["seams"] >= SEAMS_SOFT
 	out["ridge_caps"] = out["seams"] == SEAMS_CAPS
 	# Cap Outline: None / Line / Blurred (older roofs: on / off).
@@ -3055,7 +3423,7 @@ func _full_cfg(cfg) -> Dictionary:
 			out["recolor_on"] = RC_HIP if which == 0 else (RC_RIDGE if which == 1 else RC_CAPS)
 	for k in ["cap_bright", "cap_hue", "cap_sat", "cap_recolor", "cap_recolor_on"]:
 		out.erase(k)
-	out["recolor_on"] = int(clamp(int(out["recolor_on"]), 0, RC_FLAT))
+	out["recolor_on"] = int(clamp(int(out["recolor_on"]), 0, RC_BREAK))
 	out["flat_src"] = int(clamp(int(out["flat_src"]), 0, 1))
 	out["flat_pattern"] = str(out["flat_pattern"])
 	out["ridge_ends"] = int(clamp(int(out["ridge_ends"]), 0, 1))
@@ -3296,6 +3664,8 @@ func _sync_shape(node, key: String, cfg) -> void:
 	# texture changed...): back to Auto.
 	if cfg is Dictionary and int(cfg.get("cap_style", 0)) == 3 and not _has_pieces(mat.get_shader_param("albedo")):
 		cfg["cap_style"] = 0
+	if cfg is Dictionary and int(cfg.get("break_style", 0)) == 3 and not _has_pieces(mat.get_shader_param("albedo")):
+		cfg["break_style"] = 0
 		ck = _cheap_key(node, mat, cfg)
 	st["ck"] = ck
 	st["rev"] = _map_rev
@@ -3577,6 +3947,7 @@ func _signature(node, mat, cfg: Dictionary) -> String:
 
 
 const SKIRT_NAME = "BRPContactShadow"
+const OWN_NAME = "BRPOwnShadow"
 const TIPS_NAME = "BRPCapTips"
 const BAKE_HOLDER = "BetterRoofPatternsBakes"
 const BAKE_SAMPLES = 64           # disc samples per baked texel
@@ -3620,12 +3991,15 @@ func _update_skirt(node, mat: ShaderMaterial, cfg: Dictionary, st: Dictionary = 
 		node.get_global_transform() if full["apex_on"] and full["apex_lock"] else null,
 		full["edge"], full["pitch"], full["mirror"], full["round_ends"], full["seams"], full["merge_height"],
 		full["valley_width"], full["valley_opacity"], full["flat_on"], full["flat_size"], st.get("flook", ""),
+		full["slope"], full["break_pos"], full["break_str"], full["slope_curve"], full["break_seam"],
 		mat.get_shader_param("rotation"), tex.get_instance_id() if tex != null else 0,
 		m.get("sig", "") if m != null else ""])
 	var sk = node.get_node_or_null(SKIRT_NAME)
 	var bake = st.get("bake")
 	var bake_ok = bake != null and is_instance_valid(bake["vp"]) and is_instance_valid(bake["poly"])
-	if sk != null and bake_ok and st.get("bake_key") == bkey:
+	var own = node.get_node_or_null(OWN_NAME)
+	var need_own = mat.get_shader_param("valley_own") == false
+	if sk != null and bake_ok and (own != null) == need_own and st.get("bake_key") == bkey:
 		return
 	st["bake_key"] = bkey
 	var rh = mat.get_shader_param("row_h")
@@ -3686,6 +4060,30 @@ func _update_skirt(node, mat: ShaderMaterial, cfg: Dictionary, st: Dictionary = 
 	sm.set_shader_param("bake_pos", rect.position)
 	sm.set_shader_param("bake_size", rect.size)
 	sk.material = sm
+	# Broken / Curved slopes: the same rectangle above the shape, for its own
+	# side of the junction line.
+	if not need_own:
+		_remove_own(node)
+		return
+	if own == null:
+		own = Polygon2D.new()
+		own.name = OWN_NAME
+		node.add_child(own)
+		# (under the ends of the hips)
+		var tips = node.get_node_or_null(TIPS_NAME)
+		if tips != null:
+			node.move_child(own, tips.get_index())
+	own.polygon = corners
+	var om = sm.duplicate()
+	om.set_shader_param("own_mode", true)
+	own.material = om
+
+
+func _remove_own(node) -> void:
+	var own = node.get_node_or_null(OWN_NAME)
+	if own != null:
+		node.remove_child(own)
+		own.queue_free()
 
 
 # Renders the bake of a state: rough (few samples, small) or full quality.
@@ -3855,6 +4253,7 @@ func _remove_skirt(node, st) -> void:
 		if sk != null:
 			node.remove_child(sk)
 			sk.queue_free()
+		_remove_own(node)
 	_free_bake(st)
 
 
@@ -4264,6 +4663,7 @@ func update_material(mat: ShaderMaterial, poly: PoolVector2Array, cfg: Dictionar
 	# Flat Roof with Ridge Caps: a ridge all around the flat part.
 	var flat_ok = bool(cfg.get("flat_on", false)) and not (mode == MODE_FILL and not bool(cfg.get("mirror", false)))
 	mat.set_shader_param("flat_edge", seams == SEAMS_CAPS and flat_ok)
+	var slope = _slope_kind(cfg)
 	# Ridge Caps where there are none: soft seams.
 	if seams == SEAMS_CAPS and not caps_ok:
 		seams = SEAMS_SOFT
@@ -4283,7 +4683,7 @@ func update_material(mat: ShaderMaterial, poly: PoolVector2Array, cfg: Dictionar
 	# -100..100 % = gamma 4 .. 0.25, Hue in turns, Saturation -100..100 % =
 	# grey .. twice as saturated.
 	var rc = bool(cfg.get("recolor", false))
-	for part in ["tile", "hip", "ridge", "flat"]:
+	for part in ["tile", "hip", "ridge", "flat", "break"]:
 		var k = Vector3(1.0, 0.0, 1.0)
 		if rc:
 			var b = float(cfg.get(part + "_bright", 0.0)) + float(cfg.get("all_bright", 0.0))
@@ -4353,6 +4753,7 @@ func update_material(mat: ShaderMaterial, poly: PoolVector2Array, cfg: Dictionar
 	mat.set_shader_param("valley_strength", clamp(float(cfg.get("valley_opacity", 35.0)) / 100.0, 0.0, 1.0))
 	mat.set_shader_param("junction_ink", max(float(cfg.get("valley_line", 100.0)) / 100.0, 0.0))
 	mat.set_shader_param("own_vis", _vis_offset(info, cfg))
+	st["cap_sim"] = _rib_sim(poly) if slope != SLOPE_STRAIGHT and mode == MODE_HIP else CAP_SIM
 	if mode == MODE_CENTER:
 		_update_round(mat, poly, cfg, info, st)
 	elif mode == MODE_HIP:
@@ -4360,11 +4761,166 @@ func update_material(mat: ShaderMaterial, poly: PoolVector2Array, cfg: Dictionar
 	else:
 		_update_fill(mat, poly, cfg, info)
 		_set_edges(mat, poly, _area_centroid(poly), st)
+	_set_slope(mat, poly, cfg, info, mode, st)
 	_set_flat(mat, poly, cfg, info, mode)
+	if slope == SLOPE_BROKEN:
+		_set_break(mat, cfg, info, mode, cstyle, pieces, crh, tn)
 	var fxf: Transform2D = st.get("xform", Transform2D.IDENTITY)
 	mat.set_shader_param("flat_ax", fxf.x)
 	mat.set_shader_param("flat_ay", fxf.y)
 	mat.set_shader_param("flat_origin", fxf.origin)
+
+
+# Line along the break of a Broken slope: its own caps (Break Seam).
+# cstyle, pieces: those of the ridges; crh, tn: tile rows of the texture.
+func _set_break(mat: ShaderMaterial, cfg: Dictionary, info: Dictionary, mode: int, cstyle: int, pieces: Dictionary, crh: float, tn: float) -> void:
+	mat.set_shader_param("break_seam", int(cfg.get("break_seam", SEAMS_CAPS)))
+	mat.set_shader_param("break_over", int(cfg.get("break_layer", 0)) == 1)
+	mat.set_shader_param("break_outline", int(cfg.get("break_outline", 1)))
+	mat.set_shader_param("break_scale", clamp(float(cfg.get("break_width", 60.0)), 10.0, 500.0) / 100.0)
+	var style = int(cfg.get("break_style", 0))
+	var t = null
+	if style == CAP_PATH:
+		t = _path_tex(str(cfg.get("break_path", "")))
+	elif style == 3:
+		t = _roof_pieces(mat.get_shader_param("albedo")).get("ridge")
+	if style >= 3:
+		# (no texture: path not chosen, pack missing...: like the ridges)
+		style = 3 if t != null else 0
+	if style == 0:
+		style = cstyle
+		if cstyle == 3:
+			t = pieces["ridge"]
+	if style == 3:
+		# Its texture goes where there is room (see aux_tex in the shader).
+		var slot = 1
+		if cstyle != 3:
+			mat.set_shader_param("cap_ridge_tex", t)
+		elif t == pieces["ridge"]:
+			slot = 1
+		elif t == pieces["hip"]:
+			slot = 0
+		elif mode == MODE_FILL:
+			# (no hips there)
+			mat.set_shader_param("cap_hip_tex", t)
+			slot = 0
+		elif mat.get_shader_param("flat_on") == true and int(mat.get_shader_param("flat_src")) == 1:
+			# No room left (the flat part has a pattern): the ridges' one.
+			t = pieces["ridge"]
+		else:
+			mat.set_shader_param("aux_tex", t)
+			slot = 2
+		mat.set_shader_param("break_slot", slot)
+		mat.set_shader_param("break_vis", _strip_vis(t))
+		mat.set_shader_param("break_ink", _strip_ink(t))
+	mat.set_shader_param("break_style", style)
+	mat.set_shader_param("break_base", min(info["w"] / tn if style == 1 and tn > 0.0 else crh, 128.0))
+
+
+# Slope of a roof: Straight, Broken or Curved (Hip, Gap Free).
+func _slope_kind(cfg: Dictionary) -> int:
+	var mode = int(cfg.get("mode", MODE_FILL))
+	if mode == MODE_HIP or mode == MODE_FILL:
+		return int(cfg.get("slope", SLOPE_STRAIGHT))
+	return SLOPE_STRAIGHT
+
+
+func _set_slope(mat: ShaderMaterial, poly: PoolVector2Array, cfg: Dictionary, info: Dictionary, mode: int, st: Dictionary) -> void:
+	var kind = _slope_kind(cfg)
+	mat.set_shader_param("slope_on", kind != SLOPE_STRAIGHT)
+	mat.set_shader_param("slope_break", clamp(float(cfg.get("break_pos", 35.0)), 5.0, 95.0) / 100.0 if kind == SLOPE_BROKEN else -1.0)
+	if kind == SLOPE_STRAIGHT:
+		return
+	var vx = mat.get_shader_param("v_max")
+	var vn = mat.get_shader_param("v_min")
+	vx = float(vx) if vx != null else 0.0
+	vn = float(vn) if vn != null else 0.0
+	mat.set_shader_param("slope_h", max(_flat_hmax(poly, cfg, mode, vx, vn, float(info["h"])), 0.001))
+	var t = _slope_table(cfg)
+	mat.set_shader_param("slope_len", t["len"])
+	# (row 2, like the Profile of Centered roofs)
+	var img = Image.new()
+	img.create(PROFILE_LUT_N, 3, false, Image.FORMAT_RGBAF)
+	img.blit_rect(t["image"], Rect2(0, 0, PROFILE_LUT_N, 1), Vector2(0, 2))
+	var lut = st.get("lut")
+	if lut == null:
+		lut = ImageTexture.new()
+		st["lut"] = lut
+	lut.create_from_image(img, 0)
+	mat.set_shader_param("lut", lut)
+
+
+# Height of a Broken / Curved slope at x (share of the way from the eave to
+# the top, seen from above). Broken: 1 at the top, as high as a straight
+# slope. Curved: an arc, from nearly flat to a half circle.
+func _slope_z(cfg: Dictionary, x: float) -> float:
+	if int(cfg.get("slope", SLOPE_STRAIGHT)) == SLOPE_BROKEN:
+		var xb = clamp(float(cfg.get("break_pos", 35.0)), 5.0, 95.0) / 100.0
+		var zb = xb + (1.0 - xb) * clamp(float(cfg.get("break_str", 60.0)), 0.0, 90.0) / 100.0
+		return zb * x / xb if x < xb else zb + (1.0 - zb) * (x - xb) / (1.0 - xb)
+	var s = lerp(0.15, 1.0, clamp(float(cfg.get("slope_curve", 75.0)), 0.0, 100.0) / 100.0)
+	var r = (1.0 + s * s) / (2.0 * s)
+	return sqrt(max(r * r - (1.0 - x) * (1.0 - x), 0.0)) - (r - s)
+
+
+var _slope_cache = {}
+
+# Lookup table of a slope (see slope_at in the shader) and its number of
+# rows compared with a straight slope: {image, len}. The rows are as wide as
+# the texture's where the roof is the flattest.
+func _slope_table(cfg: Dictionary) -> Dictionary:
+	var kind = int(cfg.get("slope", SLOPE_STRAIGHT))
+	var key = "%d_%.1f_%.1f" % [kind, float(cfg.get("break_pos", 35.0)), float(cfg.get("break_str", 60.0))] if kind == SLOPE_BROKEN \
+		else "%d_%.1f" % [kind, float(cfg.get("slope_curve", 75.0))]
+	if _slope_cache.has(key):
+		return _slope_cache[key]
+	if _slope_cache.size() > 64:
+		# (sliders being dragged)
+		_slope_cache.clear()
+	var sub = 8
+	var n = (PROFILE_LUT_N - 1) * sub
+	var slopes = []
+	var smin = INF
+	for i in range(n):
+		var sl = max(_slope_z(cfg, float(i + 1) / n) - _slope_z(cfg, float(i) / n), 0.0) * n
+		slopes.append(sl)
+		smin = min(smin, sl)
+	var base = sqrt(1.0 + smin * smin)
+	var rows = [0.0]
+	for i in range(n):
+		rows.append(rows[i] + min(sqrt(1.0 + slopes[i] * slopes[i]) / base, 4.0) / n)
+	var total = max(rows[n], 0.000001)
+	var cone_n = sin(deg2rad(40.0))
+	var img = Image.new()
+	img.create(PROFILE_LUT_N, 1, false, Image.FORMAT_RGBAF)
+	img.lock()
+	for k in range(PROFILE_LUT_N):
+		var i = int(min(k * sub, n - 1))
+		var sl = slopes[i]
+		img.set_pixel(k, 0, Color(rows[k * sub] / total, clamp(sl / sqrt(1.0 + sl * sl) / cone_n, 0.0, 1.6),
+			min(sqrt(1.0 + sl * sl) / base, 4.0), _slope_z(cfg, float(k) / (PROFILE_LUT_N - 1))))
+	img.unlock()
+	var out = {"image": img, "len": total}
+	_slope_cache[key] = out
+	return out
+
+
+# Broken / Curved Hip roofs: Ridge Caps on every corner of a regular polygon
+# (up to RIB_SIDES sides) whose corners would else be too flat for one.
+func _rib_sim(poly: PoolVector2Array) -> float:
+	var n = poly.size()
+	if n < 9 or n > RIB_SIDES:
+		return CAP_SIM
+	var per = 0.0
+	for i in range(n):
+		per += poly[i].distance_to(poly[(i + 1) % n])
+	var side = per / n
+	for i in range(n):
+		var a = poly[(i + 1) % n] - poly[i]
+		var b = poly[(i + 2) % n] - poly[(i + 1) % n]
+		if abs(a.length() - side) > side * 0.2 or abs(abs(a.angle_to(b)) - TAU / n) > 0.2 * TAU / n:
+			return CAP_SIM
+	return 0.95
 
 
 # Flat Roof: flat part, its size and texture.
@@ -4643,6 +5199,9 @@ func _set_merge(mat: ShaderMaterial, cfg: Dictionary, st: Dictionary) -> void:
 	img.create(width, rows.size() * 5, false, Image.FORMAT_RGBAF)
 	img.lock()
 	var cost = 0.0
+	# Broken / Curved slopes: the heights do not tell how far the junction line
+	# is. The valley shadow on this roof comes from the bake (see own_shadow).
+	var sloped = _slope_kind(cfg) != SLOPE_STRAIGHT
 	for pi in range(rows.size()):
 		var e = rows[pi]
 		var pcfg = _full_cfg(e["cfg"])
@@ -4704,7 +5263,14 @@ func _set_merge(mat: ShaderMaterial, cfg: Dictionary, st: Dictionary) -> void:
 		# (y: its flat part looks the same as this roof's: they are one)
 		var own_look = str(st.get("flook", ""))
 		var same = fcap >= 0.0 and own_look != "" and str(e.get("flook", "")) == own_look
-		img.set_pixel(6, r0, Color(fcap, 1.0 if same else 0.0, 0.0, 0.0))
+		# Broken / Curved slope: its top (0: straight) and its heights.
+		var stop = 0.0
+		if _slope_kind(pcfg) != SLOPE_STRAIGHT:
+			sloped = true
+			stop = max(_flat_hmax(poly, pcfg, pmode, vmax, vmin, size.y), 0.001) * pscale
+			for k in range(LUT_N):
+				img.set_pixel(k, r0 + 1, Color(_slope_z(pcfg, float(k) / (LUT_N - 1)), 0.0, 0.0, 0.0))
+		img.set_pixel(6, r0, Color(fcap, 1.0 if same else 0.0, 0.0, stop))
 		var ei = _edges_image(poly, n)
 		ei.lock()
 		for i in range(n):
@@ -4718,6 +5284,7 @@ func _set_merge(mat: ShaderMaterial, cfg: Dictionary, st: Dictionary) -> void:
 		st["merge_tex"] = dtex
 	dtex.create_from_image(img, 0)
 	mat.set_shader_param("merge_on", true)
+	mat.set_shader_param("valley_own", not sloped)
 	mat.set_shader_param("merge_data", dtex)
 	mat.set_shader_param("merge_count", rows.size())
 	mat.set_shader_param("merge_lut_n", LUT_N)
@@ -4939,8 +5506,10 @@ func _set_edges(mat: ShaderMaterial, poly: PoolVector2Array, apex: Vector2, st: 
 	for i in range(n):
 		nrm.append(Vector2(dirs[i].y, -dirs[i].x) * sgn)
 		lens.append(poly[i].distance_to(poly[(i + 1) % n]))
-	var runs = _cap_runs(n, dirs, nrm, lens, sgn)
-	var ends = _cap_ends(poly, n, dirs, nrm, sgn, runs["soft"], runs["tt"])
+	var sim = float(st.get("cap_sim", CAP_SIM))
+	mat.set_shader_param("cap_sim", sim)
+	var runs = _cap_runs(n, dirs, nrm, lens, sgn, sim)
+	var ends = _cap_ends(poly, n, dirs, nrm, sgn, runs["soft"], runs["tt"], sim)
 	var cuts = st.get("cut_edges", [])
 	var cn = int(min(cuts.size(), MAX_EDGES))
 	var img = Image.new()
@@ -4984,12 +5553,12 @@ func _set_edges(mat: ShaderMaterial, poly: PoolVector2Array, apex: Vector2, st: 
 # outlines). Per face: part of such a run (1 / 0), and S0, T' such that a
 # point of a ridge at depth d is at S0 + (along the face) - d * T' along the
 # run, unbroken from one face to the next (ridge tiles follow curves).
-func _cap_runs(n: int, dirs: Array, nrm: Array, lens: Array, sgn: float) -> Dictionary:
+func _cap_runs(n: int, dirs: Array, nrm: Array, lens: Array, sgn: float, sim: float = CAP_SIM) -> Dictionary:
 	var soft = []
 	var tt = []
 	for i in range(n):
 		var ip = (i - 1 + n) % n
-		var ok = nrm[ip].dot(nrm[i]) > CAP_SIM
+		var ok = nrm[ip].dot(nrm[i]) > sim
 		soft.append(ok)
 		# tan(half the turn at the vertex), > 0 at outer corners.
 		var turn = atan2(dirs[ip].cross(dirs[i]), dirs[ip].dot(dirs[i])) * sgn
@@ -5042,7 +5611,7 @@ func _cap_runs(n: int, dirs: Array, nrm: Array, lens: Array, sgn: float) -> Dict
 # to about one point (its centre); the faces on both sides of the curved part
 # meet in a line that ends there. Each: [face, face, end point, direction
 # from the end along the line, first and last face of the curved part].
-func _cap_ends(poly: PoolVector2Array, n: int, dirs: Array, nrm: Array, sgn: float, soft: Array, tt: Array) -> Array:
+func _cap_ends(poly: PoolVector2Array, n: int, dirs: Array, nrm: Array, sgn: float, soft: Array, tt: Array, sim: float = CAP_SIM) -> Array:
 	var out = []
 	var pts = []
 	var dep = []
@@ -5085,7 +5654,7 @@ func _cap_ends(poly: PoolVector2Array, n: int, dirs: Array, nrm: Array, sgn: flo
 			continue
 		var x = (grp[0] - 1 + n) % n
 		var y = (grp[grp.size() - 1] + 1) % n
-		if x == y or nrm[x].dot(nrm[y]) > CAP_SIM:
+		if x == y or nrm[x].dot(nrm[y]) > sim:
 			continue
 		var mid = grp[grp.size() / 2]
 		var p = _cap_junction(poly, nrm, x, y, mid)
@@ -5986,6 +6555,10 @@ func _make_section(align: Node, anchor, node_name: String, section: String, full
 		section, "profile")
 	# Profile above Seams.
 	opts.move_child(c["profile"]["row"], c["seams"]["row"].get_index())
+	c["slope"] = _make_option(opts, "Slope", ["Straight", "Broken", "Curved"],
+		"Shape of the slopes (Hip, Gap Free). Broken: steep\nat the bottom, gentle at the top (mansard, barn roof). Curved:\nround (barrel roof; dome with ribs on a Hip polygon).",
+		section, "slope")
+	opts.move_child(c["slope"]["row"], c["seams"]["row"].get_index())
 	if not full:
 		c["flat_on"] = _make_toggle(opts, "Flat Roof",
 			"The next roofs drawn have a flat top (settings: Select Tool).",
@@ -6049,6 +6622,42 @@ func _make_section(align: Node, anchor, node_name: String, section: String, full
 		c["curve"] = _make_slider(opts, "Curve", 0.0, 100.0, "%",
 			"How steep the slope gets at the eave (Dome, Low Dome, Spire, Onion).\nHigher: rows of tiles packed tighter near the eave.",
 			section, "curve", icon_reset)
+		c["break_pos"] = _make_slider(opts, "Break Position", 5.0, 95.0, "%",
+			"Where the slope breaks, from the eave (0%) to the top (100%).",
+			section, "break_pos", icon_reset)
+		c["break_str"] = _make_slider(opts, "Break Strength", 0.0, 90.0, "%",
+			"How much steeper the bottom is than the top (0%: a straight slope).",
+			section, "break_str", icon_reset)
+		c["break_seam"] = _make_option(opts, "Break Seam", ["None", "Line", "Soft", "Ridge Caps"],
+			"The line along the break. None: plain.\nLine: ink line and a small shadow. Soft: a light crease. Ridge\nCaps: a row of cap tiles with its own settings (cog), narrower\nthan the ridges by default. Its colours: Recolor, Part Break.",
+			section, "break_seam")
+		c["break_cog"] = _make_cog(section, "Break Seam settings: style, width and outline.")
+		c["break_seam"]["row"].add_child(c["break_cog"])
+		c["break_layer"] = _make_option(opts, "Break Layer", ["Under Hips", "Over Hips"],
+			"Draws the line along the break under or over the hips.",
+			section, "break_layer")
+		c["break_style"] = _make_option(opts, "Break Style", ["Same as Ridge", "Turned Tiles", "Texture Band", "Path", "Roof Pieces"],
+			"What the break's caps are made of (see Cap Style). Same as Ridge:\nthe Cap Style of the ridges.",
+			section, "break_style")
+		# (as in Cap Style)
+		var bso0: OptionButton = c["break_style"]["option"]
+		bso0.set_item_id(3, CAP_PATH)
+		bso0.set_item_id(4, 3)
+		var break_reset = _make_reset(icon_reset, "Reset all the Break Seam settings to their defaults")
+		break_reset.connect("pressed", self, "_on_break_reset", [section])
+		c["break_style"]["row"].add_child(break_reset)
+		c["break_path"] = _make_path_pick(opts, "Break Path", "Path Tool texture of the break's caps.", section, "break_path")
+		c["break_width"] = _make_slider(opts, "Break Width", 10.0, 300.0, "%",
+			"Width of the break's caps (100%: as wide as a ridge).",
+			section, "break_width", icon_reset)
+		c["break_outline"] = _make_option(opts, "Break Outline", ["None", "Line", "Blurred"],
+			"Edge of the break's caps: plain, a black ink line, or blurred.",
+			section, "break_outline")
+		c["break_box"] = _make_box(opts, c["break_seam"]["row"].get_index() + 1,
+			[c["break_style"]["row"], c["break_path"]["row"], c["break_width"]["row"], c["break_outline"]["row"]])
+		c["slope_curve"] = _make_slider(opts, "Curve", 0.0, 100.0, "%",
+			"How round the slope is: nearly flat (0%) to a half circle (100%).",
+			section, "slope_curve", icon_reset)
 		# Curve right under Profile.
 		opts.move_child(c["curve"]["row"], c["profile"]["row"].get_index() + 1)
 		c["apex_on"] = _switch_cog(c, opts, "Custom Top Position", "Custom Top Position settings: X / Y.",
@@ -6192,8 +6801,8 @@ func _make_section(align: Node, anchor, node_name: String, section: String, full
 			"Changes the brightness, hue and saturation of the roof: each\npart (tiles, hips, ridges, flat part) has its own.",
 			section, "recolor")
 		opts.move_child(c["recolor_row"], c["rc_sep"].get_index() + 1)
-		c["recolor_on"] = _make_option(opts, "Part", ["All Roof", "Tiles", "Hip & Ridge", "Hip", "Ridge", "Flat Part"],
-			"The part the sliders below change. All Roof: its own values,\nadded to each part's. Hip & Ridge: both at once. Hip, Ridge:\nwith Ridge Caps; Flat Part: with Flat Roof.",
+		c["recolor_on"] = _make_option(opts, "Part", ["All Roof", "Tiles", "Hip & Ridge", "Hip", "Ridge", "Flat Part", "Break"],
+			"The part the sliders below change. All Roof: its own values,\nadded to each part's. Hip & Ridge: both at once. Hip, Ridge:\nwith Ridge Caps; Flat Part: with Flat Roof; Break: the caps along\nthe break of a Broken slope.",
 			section, "recolor_on")
 		c["rc_bright"] = _make_slider(opts, "Brightness", -100.0, 100.0, "%",
 			"Brightness (changes the gamma: darker or lighter).",
@@ -6228,11 +6837,11 @@ func _group_ui(c: Dictionary) -> void:
 	var opts: VBoxContainer = c["opts"]
 	opts.add_constant_override("separation", 6)
 	var full = c["full"]
-	var shape = [c["modes"].values()[0].get_parent(), c["mirror"], c["round_ends"]["row"], c["profile"]["row"]]
+	var shape = [c["modes"].values()[0].get_parent(), c["mirror"], c["round_ends"]["row"], c["profile"]["row"], c["slope"]["row"]]
 	var seams = [c["seams"]["row"]]
 	var groups = []
 	if full:
-		shape += [c["curve"]["row"], c["taper"], c["apex_on_row"], c["apex_box"], c["freeze_on"]]
+		shape += [c["break_pos"]["row"], c["break_str"]["row"], c["break_seam"]["row"], c["break_box"], c["break_layer"]["row"], c["slope_curve"]["row"], c["curve"]["row"], c["taper"], c["apex_on_row"], c["apex_box"], c["freeze_on"]]
 		seams += [c["cap_box"], c["side_ink"]]
 		groups = [shape, seams, [c["flat_on_row"], c["flat_box"]], [c["merge"].get_parent(), c["merge_box"]],
 			[c["shade_on_row"], c["global_light"], c["shade"]["row"], c["light"]["row"]],
@@ -6450,11 +7059,11 @@ func _on_merge_cog(_pressed: bool, section: String) -> void:
 func _on_option_selected(index: int, section: String, field: String) -> void:
 	if _updating_ui:
 		return
-	if field == "cap_style":
+	if field == "cap_style" or field == "break_style":
 		# (its items are not in the order of their values)
 		var cc = _ui.get(section)
-		if cc != null and cc.has("cap_style"):
-			index = cc["cap_style"]["option"].get_item_id(index)
+		if cc != null and cc.has(field):
+			index = cc[field]["option"].get_item_id(index)
 	if section == "tool":
 		_tool_cfg[field] = index
 		_update_visibility(section)
@@ -6467,6 +7076,8 @@ func _on_option_selected(index: int, section: String, field: String) -> void:
 	var c = _ui.get(section)
 	if field == "cap_style" and index == CAP_PATH and c != null and c.has("cap_path_ridge") and c["cap_path_ridge"]["path"] == "" and c["cap_path_hip"]["path"] == "":
 		_open_path_pop(section, "cap_path_ridge")
+	if field == "break_style" and index == CAP_PATH and c != null and c.has("break_path") and c["break_path"]["path"] == "":
+		_open_path_pop(section, "break_path")
 	if field == "flat_src" and index == 1 and c != null and c.has("flat_pattern") and c["flat_pattern"]["path"] == "":
 		_open_path_pop(section, "flat_pattern")
 	if field == "recolor_on":
@@ -6476,13 +7087,24 @@ func _on_option_selected(index: int, section: String, field: String) -> void:
 const CAP_KEYS = ["cap_style", "cap_path_ridge", "cap_path_hip", "cap_width", "cap_width_hip", "cap_width_on",
 	"cap_outline", "cap_corners", "cap_tip", "ridge_ends", "cap_fade"]
 
+const BREAK_KEYS = ["break_style", "break_path", "break_width", "break_outline"]
+
 # Reset button beside Cap Style: every Ridge Caps setting back to default.
 func _on_caps_reset(section: String) -> void:
+	_reset_keys(section, CAP_KEYS)
+
+
+# The same beside Break Style.
+func _on_break_reset(section: String) -> void:
+	_reset_keys(section, BREAK_KEYS)
+
+
+func _reset_keys(section: String, keys: Array) -> void:
 	var c = _ui.get(section)
 	if c == null or section != "select":
 		return
 	var fields = {}
-	for k in CAP_KEYS:
+	for k in keys:
 		fields[k] = DEFAULT_CFG[k]
 	_apply_fields(section, fields)
 	var store = _get_store()
@@ -6761,7 +7383,15 @@ func _set_ui_values(section: String, cfg, enabled: bool) -> void:
 	c["flat_on"].pressed = full["flat_on"]
 	c["seams"]["option"].select(full["seams"])
 	c["profile"]["option"].select(full["profile"])
+	c["slope"]["option"].select(full["slope"])
 	if c["full"]:
+		for sk in ["break_pos", "break_str", "break_width", "slope_curve"]:
+			_set_ctl(c[sk], full[sk])
+		c["break_seam"]["option"].select(full["break_seam"])
+		c["break_layer"]["option"].select(full["break_layer"])
+		c["break_style"]["option"].select(c["break_style"]["option"].get_item_index(full["break_style"]))
+		_set_path_pick(c["break_path"], full["break_path"], false)
+		c["break_outline"]["option"].select(full["break_outline"])
 		c["freeze_on"].pressed = full.has("frozen")
 		_set_ctl(c["curve"], full["curve"])
 		_set_ctl(c["ridge_offset"], full["ridge_offset"])
@@ -6832,7 +7462,15 @@ func _read_ui_cfg(section: String) -> Dictionary:
 	cfg["round_ends"] = c["round_ends"]["option"].selected
 	cfg["seams"] = c["seams"]["option"].selected
 	cfg["profile"] = c["profile"]["option"].selected
+	cfg["slope"] = c["slope"]["option"].selected
 	if c["full"]:
+		for sk in ["break_pos", "break_str", "break_width", "slope_curve"]:
+			cfg[sk] = float(c[sk]["spin"].value)
+		cfg["break_seam"] = c["break_seam"]["option"].selected
+		cfg["break_layer"] = c["break_layer"]["option"].selected
+		cfg["break_style"] = c["break_style"]["option"].get_selected_id()
+		cfg["break_path"] = c["break_path"]["path"]
+		cfg["break_outline"] = c["break_outline"]["option"].selected
 		cfg["curve"] = float(c["curve"]["spin"].value)
 		cfg["ridge_offset"] = float(c["ridge_offset"]["spin"].value)
 		cfg["scale"] = float(c["scale"]["spin"].value)
@@ -6896,6 +7534,21 @@ func _update_visibility(section: String) -> void:
 	c["round_ends"]["row"].visible = mode == MODE_FILL and c["mirror"].pressed
 	# Seams: wherever the roof has ridge / hip lines; Ridge Caps only on Hip
 	# and Gap Free with Two Slopes.
+	var slope_ok = mode == MODE_HIP or mode == MODE_FILL
+	var slope = c["slope"]["option"].selected if slope_ok else SLOPE_STRAIGHT
+	c["slope"]["row"].visible = slope_ok
+	if c["full"]:
+		c["break_pos"]["row"].visible = slope == SLOPE_BROKEN
+		c["break_str"]["row"].visible = slope == SLOPE_BROKEN
+		c["slope_curve"]["row"].visible = slope == SLOPE_CURVED
+		# Break Seam cog: greyed except for Ridge Caps.
+		c["break_seam"]["row"].visible = slope == SLOPE_BROKEN
+		c["break_layer"]["row"].visible = slope == SLOPE_BROKEN and mode == MODE_HIP and c["break_seam"]["option"].selected != SEAMS_NONE
+		var break_caps = slope == SLOPE_BROKEN and c["break_seam"]["option"].selected == SEAMS_CAPS
+		_cog_on(c["break_cog"], break_caps)
+		c["break_box"].visible = break_caps and c["break_cog"].pressed
+		c["break_path"]["row"].visible = c["break_style"]["option"].get_selected_id() == CAP_PATH
+		c["recolor_on"]["option"].set_item_disabled(RC_BREAK, not break_caps)
 	var caps_ok = mode == MODE_HIP or (mode == MODE_FILL and c["mirror"].pressed)
 	# Flat Roof: Ridge Caps in every mode (a ridge around the flat part).
 	# (none on Gap Free roofs with one slope: Two Slopes off)
@@ -6916,6 +7569,12 @@ func _update_visibility(section: String) -> void:
 			cso.select(0)
 			if not _updating_ui:
 				_apply_fields(section, {"cap_style": 0})
+		var bso = c["break_style"]["option"]
+		bso.set_item_disabled(bso.get_item_index(3), not pieces_ok)
+		if not pieces_ok and bso.get_selected_id() == 3:
+			bso.select(0)
+			if not _updating_ui:
+				_apply_fields(section, {"break_style": 0})
 	c["profile"]["row"].visible = mode == MODE_CENTER
 	if c.has("curve"):
 		c["curve"]["row"].visible = mode == MODE_CENTER and c["profile"]["option"].selected != PROFILE_CONE
@@ -6926,7 +7585,7 @@ func _update_visibility(section: String) -> void:
 		c["flat_on"].visible = flat_ok
 		_update_groups(c)
 		return
-	var shaded = mode != MODE_FILL or c["mirror"].pressed
+	var shaded = mode != MODE_FILL or c["mirror"].pressed or slope != SLOPE_STRAIGHT
 	c["ridge_offset"]["row"].visible = mode == MODE_FILL and c["mirror"].pressed
 	c["taper"].visible = mode == MODE_CENTER
 	c["pitch"]["row"].visible = true
@@ -7225,7 +7884,7 @@ func _fill_path_pop(text: String) -> void:
 		_path_pop_same.visible = true
 	else:
 		_path_pop_same.text = "Same as Hip"
-		_path_pop_same.visible = c != null and c["cap_path_hip"]["path"] != "" and _ui_mode(_path_pop_target[0]) != MODE_FILL
+		_path_pop_same.visible = c != null and _path_pop_target[1] == "cap_path_ridge" and c["cap_path_hip"]["path"] != "" and _ui_mode(_path_pop_target[0]) != MODE_FILL
 	for path in _path_items():
 		var name = _path_name(path)
 		var key = path.to_lower()
@@ -7460,7 +8119,7 @@ func _rc_show(section: String) -> void:
 		return
 	_rc_marks(c)
 	var on = c["recolor_on"]["option"].selected
-	var part = ["all", "tile", "ridge", "hip", "ridge", "flat"][clamp(on, 0, 5)]
+	var part = ["all", "tile", "ridge", "hip", "ridge", "flat", "break"][clamp(on, 0, RC_BREAK)]
 	var was = _updating_ui
 	_updating_ui = true
 	for ch in ["bright", "hue", "sat"]:
@@ -7501,7 +8160,7 @@ func _on_tex_reset(section: String) -> void:
 # Recolor Part menu: a star on the parts changed from their defaults (Hip &
 # Ridge: when one of its parts is).
 func _rc_marks(c: Dictionary) -> void:
-	var names = ["All Roof", "Tiles", "Hip & Ridge", "Hip", "Ridge", "Flat Part"]
+	var names = ["All Roof", "Tiles", "Hip & Ridge", "Hip", "Ridge", "Flat Part", "Break"]
 	var rco: OptionButton = c["recolor_on"]["option"]
 	for i in range(names.size()):
 		var changed = false
@@ -8418,6 +9077,16 @@ func _lib_input(event) -> void:
 				if pst0 != null:
 					pst0.set("Color", _lib_prev_color)
 				_lib_prev_color = null
+			if idx == 0 and _lib_grids[grid] == "select" and _lib_state.has(grid):
+				# First of the Select Tool's filtered list: Unofficial Patch
+				# takes it for the X (plain colour) pattern that is first in
+				# DD's list. Picked here, as DD does.
+				var m0 = grid.get_item_metadata(0)
+				var bar = grid.get_v_scroll()
+				if m0 is String and m0 != "" and not (bar.visible and bar.get_global_rect().has_point(grid.get_global_mouse_position())):
+					grid.get_tree().set_input_as_handled()
+					grid.select(0)
+					grid.emit_signal("item_selected", 0)
 			return
 		# One of ours: DD's list would not find it among its patterns.
 		grid.get_tree().set_input_as_handled()
